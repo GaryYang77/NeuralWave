@@ -60,15 +60,27 @@ class CachedBatchDataset(torch.utils.data.Dataset):
         forc_b = data["forcings"]
         bathy_b = data["bathy"]
         label_b = data["label"]
+        alt_b = data["altimetry"] if "altimetry" in data.files else None #LWF
         mask_b = data["mask"]
         sparse_b = data["sparse"]
         region_b = data["region"] if self.has_region else None
         region_tensor = torch.from_numpy(region_b).long() if region_b is not None else None
+
+        if alt_b is None:
+            # Backward compatible with old caches without altimetry.
+            # Shape: [B, lead_time, Lon, Lat], inferred from label/mask.
+            bsz = mask_b.shape[0]
+            lead_time = label_b.shape[1] if label_b.ndim >= 2 else 1
+            lon = mask_b.shape[2] if mask_b.ndim >= 4 else 1
+            lat = mask_b.shape[3] if mask_b.ndim >= 4 else 1
+            alt_b = np.zeros((bsz, lead_time, lon, lat), dtype=np.float32)
+
         result = (
             torch.from_numpy(spec_b).float(),
             torch.from_numpy(forc_b).float(),
             torch.from_numpy(bathy_b).float(),
             torch.from_numpy(label_b).float(),
+            torch.from_numpy(alt_b).float(),
             torch.from_numpy(mask_b).bool(),
             torch.from_numpy(sparse_b).bool(),
         )
@@ -341,6 +353,7 @@ def create_train_val_dataloaders_from_source(
     norm_stats_path=None,
     sparse_mask_path=None,
     seed: int | None = None,
+    altimetry_nc=None,  #LWF
 ):
     """Create train/val loaders directly from source spectra and ERA5 wave/wind.
 
@@ -361,6 +374,7 @@ def create_train_val_dataloaders_from_source(
         spectrum_root_dir=spectrum_dir,
         wave_nc_path=wave_nc,
         wind_nc_path=wind_nc,
+        altimetry_nc_path=altimetry_nc,  #LWF
         indices=train_idx,
         time_index=time_index,
         lead_time=lead_time,
@@ -372,6 +386,7 @@ def create_train_val_dataloaders_from_source(
         spectrum_root_dir=spectrum_dir,
         wave_nc_path=wave_nc,
         wind_nc_path=wind_nc,
+        altimetry_nc_path=altimetry_nc,  #LWF
         indices=val_idx,
         time_index=time_index,
         lead_time=lead_time,
@@ -379,7 +394,7 @@ def create_train_val_dataloaders_from_source(
         norm_stats_path=norm_stats_path,
         sparse_mask_path=sparse_mask_path,
     )
-
+    train_ds.__getitem__(0)
     generator = torch.Generator(device="cpu")
     if seed is not None:
         generator.manual_seed(seed)
@@ -527,7 +542,8 @@ def _make_cache_dir(args) -> str:
     if spectrum_part is None and hasattr(args, "spectrum_dirs"):
         # Serialize dict in a stable order
         spectrum_part = "|".join(f"{k}:{args.spectrum_dirs[k]}" for k in sorted(args.spectrum_dirs.keys()))
-    key = f"{spectrum_part}|{args.wave_nc}|{args.wind_nc}|{args.start_date}|{args.end_date}|lead{args.lead_time}"
+    alt_part = getattr(args, "altimetry_nc", None)  #LWF
+    key = f"{spectrum_part}|{args.wave_nc}|{args.wind_nc}|{alt_part}|{args.start_date}|{args.end_date}|lead{args.lead_time}"  #LWF
     region_batch_sizes = getattr(args, "region_batch_sizes", None)
     if region_batch_sizes:
         mapping_str = "|".join(f"{k}:{region_batch_sizes[k]}" for k in sorted(region_batch_sizes.keys()))
@@ -546,11 +562,26 @@ def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str)
     os.makedirs(split_dir, exist_ok=True)
     count = 0
     for batch_idx, batch in enumerate(loader):
+        alt_b = None
+        region_b = None
         if len(batch) == 7:
-            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, _ = batch
-            region_b = None
-        else:
-            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, region_b, _ = batch
+            spec_b, forc_b, bathy_b, spec_label_b, mask_b, sparse_b, _ = batch # legacy: (spec, forcings, bathy, label, mask, sparse, time_strs)
+        elif len(batch) == 8:  #by LWF
+            # either:
+            #   (spec, forcings, bathy, label, alt,  mask,  sparse, time_strs)
+            # or
+            #   (spec, forcings, bathy, label, mask, sparse, region, time_strs)
+            spec_b, forc_b, bathy_b, spec_label_b = batch[0], batch[1], batch[2], batch[3]
+            fifth = batch[4]
+            if torch.is_tensor(fifth) and fifth.dtype == torch.bool:
+                # no altimetry; has region at idx 6
+                mask_b, sparse_b, region_b, _ = batch[4], batch[5], batch[6], batch[7]
+            else:
+                # has altimetry; no region
+                alt_b, mask_b, sparse_b, _ = batch[4], batch[5], batch[6], batch[7]
+        else:  #by LWF
+            # future-proof: (spec, forcings, bathy, label, alt, mask, sparse, region, time_strs)
+            spec_b, forc_b, bathy_b, spec_label_b, alt_b, mask_b, sparse_b, region_b, _ = batch
         save_kwargs = {
             "spec": spec_b.numpy(),
             "forcings": forc_b.numpy(),
@@ -559,6 +590,8 @@ def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str)
             "mask": mask_b.numpy(),
             "sparse": sparse_b.numpy(),
         }
+        if alt_b is not None:
+            save_kwargs["altimetry"] = alt_b.numpy()
         if region_b is not None:
             if torch.is_tensor(region_b):
                 region_arr = region_b.cpu().numpy()
@@ -573,6 +606,7 @@ def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str)
 def maybe_prepare_cache(args, train_loader, val_loader):
     """Load cached datasets if present; otherwise build cache once and return cached loaders."""
     cache_root = _make_cache_dir(args)
+    print(f"Cached to {cache_root}")
     train_meta = os.path.join(cache_root, "train", "meta.json")
     val_meta = os.path.join(cache_root, "val", "meta.json")
 
@@ -683,17 +717,17 @@ if __name__ == "__main__":
     # 假设脚本运行目录是 D:\GaryYang77\DataCollectionAndPreprocess\ 或类似
     
     # GRIB 文件夹根目录
-    SPEC_DIR = "./data_window/SouthChinaSea/" 
+    SPEC_DIR = "./data/RawSpectrum/Global" 
     
     # 原始 ERA5 NC 文件路径
-    WAVE_NC_FILE = "./data_window/SouthChinaSea/nc_source_data/ERA5_2022_wave_fujian.nc"
-    WIND_NC_FILE = "./data_window/SouthChinaSea/nc_source_data/ERA5_2022_wind_fujian.nc"
+    WAVE_NC_FILE = "./data/global/ERA5_2022_wave_global.nc"
+    WIND_NC_FILE = "./data/global/ERA5_2022_wind_global.nc"
     # 统计文件 (如果 rescale_forcings=False, 这个文件可以不存在，传 None 即可)
     # 建议先运行 cal_stats_raw.py 生成这个文件
     # STATS_FILE = "./data/raw_stats.json"
     
     # 测试参数
-    BATCH_SIZE = 8
+    BATCH_SIZE = 1
     LEAD_TIME = 3  # 预测未来 12 小时
     NUM_WORKERS = 0 # 【调试关键】设置为0可以在主进程中运行，报错信息更直观
     

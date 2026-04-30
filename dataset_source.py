@@ -6,6 +6,9 @@ import xarray as xr
 import torch
 from torch.utils.data import Dataset
 import warnings
+from matplotlib.pyplot import *
+def dd(var): #detach and operations
+    return var.detach().cpu().numpy().squeeze()
 
 # 忽略非关键警告
 warnings.filterwarnings("ignore")
@@ -18,6 +21,7 @@ class WaveSequenceDataset(Dataset):
                  indices,                 # 时间索引
                  time_index,              # Pandas 时间轴
                  lead_time=1,
+                 altimetry_nc_path=None,  # 高度计数据， LWF
                  rescale_forcings=False,
                  norm_stats_path=None,
                  sparse_mask_path=None):
@@ -34,7 +38,7 @@ class WaveSequenceDataset(Dataset):
         # 对应 process_source_data: wave_ds = nc.Dataset(wave_ncdata), wind_ds = ...
         self.ds_wave = xr.open_dataset(wave_nc_path)
         self.ds_wind = xr.open_dataset(wind_nc_path)
-        
+        self.altimetry_nc_path = altimetry_nc_path #by LWF
         # 2. 建立谱目录索引（自动识别 GRIB 或 NC 结构）
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
@@ -476,15 +480,35 @@ class WaveSequenceDataset(Dataset):
         # 转为字符串格式
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
+        # =======================================================
+        # Part 6: 获取高度计数据 (Altimetry) - LWF
+        # =======================================================
+        swh_label = None
+        if self.altimetry_nc_path:
+            ds_alt = xr.open_dataset( self.altimetry_nc_path)
+            if ds_alt['latitude'][-1] > ds_alt['latitude'][0]:
+                lat_slice = slice(self.u_lat_slice.stop, self.u_lat_slice.start)  # LWF
+            else:
+                lat_slice = self.u_lat_slice  # LWF
+                
+            swh_label = ds_alt['swh'].sel(
+                **{'time': slice(start_time, end_time)},
+                longitude=self.u_lon_slice,
+                latitude=lat_slice
+            ).values
+            swh_label = swh_label.transpose(0, 2, 1) # [Time, Lon, Lat]
+            
         return (
             torch.from_numpy(spec_input).float(),
             torch.from_numpy(forcings).float(),
             torch.from_numpy(bathy_final).float(),
             torch.from_numpy(spec_label).float(),
+            torch.from_numpy(swh_label).float(), # LWF
             torch.from_numpy(mask_final).bool(),
             torch.from_numpy(s_mask).bool(),
             time_strs
         )
+        
 
     def __len__(self):
         return len(self.indices)

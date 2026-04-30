@@ -13,9 +13,11 @@ import torch.optim as optim
 from tqdm import tqdm
 from dataloader_source import create_train_val_dataloaders_from_source, maybe_prepare_cache
 import gin
+gin.enter_interactive_mode()
 import argparse
 import random  # added
 from utils.norm_utils import load_input_norm, save_input_norm
+from utils.utils import calculate_wave_parameters
 
 from HPC import Prefetcher, Profiler
 from utils.logger import create_logger
@@ -97,7 +99,7 @@ def load_spec_norm_params(path: str | None, device: torch.device):
     }
 
 
-def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None, input_norm=None):
+def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None, input_norm=None, freq_hz=None, theta_deg=None):
     logger.info("Starting Model Training with Performance Profiling")
     model.to(device)
     loss_func = nn.MSELoss(reduction='none')
@@ -124,7 +126,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         prefetcher = Prefetcher(train_loader, device)
         pbar = tqdm(prefetcher, desc=f"Epoch {epoch+1}/{epochs} [Train]", total=len(train_loader))
         
-        for i, (spec_ini, forcings, bathy, spec_label, mask, sparse_mask, time_strs) in enumerate(pbar):
+        for i, (spec_ini, forcings, bathy, spec_label, swh_label, mask, sparse_mask, time_strs) in enumerate(pbar):
             with profiler.profile("1. Data Loading"):
                 spec_ini[torch.isnan(spec_ini)] = 0.0
                 spec_label[torch.isnan(spec_label)] = 0.0
@@ -180,7 +182,28 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
 
                 # sparse_mask与mask进行区分，mask是陆地和边界条件的掩码，sparse_mask是用来计算损失的掩码，但是mask属于sparse_mask的子集。
                 # 他们的true都是海洋点，false都是陆地点。
-                loss = loss_func(torch.masked_select(spec_output_rollout, loss_mask), torch.masked_select(spec_label, loss_mask)).mean()
+
+                loss1 = loss_func(torch.masked_select(spec_output_rollout, loss_mask), torch.masked_select(spec_label, loss_mask)).mean()
+                #by LWF
+                swh_mask = torch.isinf(swh_label)
+                
+                df = model.metadata['DFreq']
+                dtheta = model.metadata['DTH']
+                swh_output_rollout = 4* torch.sqrt( torch.sum(spec_output_rollout * df * dtheta,axis=(-1,-2)))
+                
+                swh_spec_label = 4* torch.sqrt( torch.sum(spec_label * df * dtheta,axis=(-1,-2)))
+                from matplotlib.pyplot import pcolor,colorbar,show,subplot
+                #pcolor(swh_output_rollout[0,2].detach().cpu().numpy(),vmin=0,vmax=1);colorbar();show()
+                subplot(121)
+                pcolor(swh_spec_label[0,2].detach().cpu().numpy().transpose()[::-1],vmin=0,vmax=8);colorbar();
+                subplot(122)
+                pcolor(swh_output_rollout[0,2].detach().cpu().numpy().transpose()[::-1],vmin=0,vmax=8);colorbar();show()
+                
+                loss2 = loss_func(torch.masked_select(swh_output_rollout, swh_mask), torch.masked_select(swh_label, swh_mask)).mean()
+                if torch.isnan(loss2):
+                    loss2 = 0
+                #by LWF
+                loss  = loss1 + loss2
             
             train_loss_sum += loss.item()
 
@@ -203,7 +226,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         with torch.no_grad():
             # 为了性能，验证集也可以用 Prefetcher
             val_prefetcher = Prefetcher(val_loader, device)
-            for spec_ini_v, forcings_v, bathy_v, spec_label_v, mask_v, sparse_mask_v, time_strs_v in val_prefetcher:
+            for spec_ini_v, forcings_v, bathy_v, spec_label_v, swh_label_v, mask_v, sparse_mask_v, time_strs_v in val_prefetcher:
                 spec_ini_v[torch.isnan(spec_ini_v)] = 0.0
                 spec_label_v[torch.isnan(spec_label_v)] = 0.0
                 spec_ini_v = spec_ini_v.squeeze(1)
@@ -276,17 +299,19 @@ def parse_args():
     """Parse command line arguments for training configuration"""
     parser = argparse.ArgumentParser(description='Neural Wave Model Training')
     # Source data paths (raw spectrum + ERA5)
-    parser.add_argument('--spectrum-dir', type=str, required=True,
+    parser.add_argument('--spectrum-dir', type=str, default=r"data/RawSpectrum/Global",
                        help='Directory of spectrum NetCDF/GRIB files')
-    parser.add_argument('--wave-nc', type=str, required=True,
+    parser.add_argument('--wave-nc', type=str, default=r"./data/global/ERA5_2022_wave_global.nc",
                        help='Path to ERA5 wave NetCDF')
-    parser.add_argument('--wind-nc', type=str, required=True,
+    parser.add_argument('--wind-nc', type=str, default=r"./data/global/ERA5_2022_wind_global.nc",
                        help='Path to ERA5 wind NetCDF')
-    parser.add_argument('--start-date', type=str, required=True,
+    parser.add_argument('--altimetry-nc', type=str, default=r"./data/altimetry_no_al_merged_2022.nc",
+                       help='Path to altimetry NetCDF (optional, default = None)')  #LWF
+    parser.add_argument('--start-date', type=str, default='2022-01-03 00:00:00',
                        help="Start datetime, e.g., '2022-01-03 00:00:00'")
-    parser.add_argument('--end-date', type=str, required=True,
+    parser.add_argument('--end-date', type=str, default='2022-01-03 12:00:00',
                        help="End datetime, e.g., '2022-01-07 23:00:00'")
-    parser.add_argument('--config-file', type=str, default="./model_configs/model_cnnfusion.gin",
+    parser.add_argument('--config-file', type=str, default="./model_configs/model_unetParam_c5_norm_wwISdn.gin",
                        help='Path to gin configuration file')
     parser.add_argument('--save-dir', type=str, default=None,
                        help='Directory to save model (auto-generated if not specified)')
@@ -294,7 +319,7 @@ def parse_args():
     # Training parameters
     parser.add_argument('--lead-time', type=int, default=3,
                        help='Lead time for prediction')
-    parser.add_argument('--batch-size', type=int, default=8,
+    parser.add_argument('--batch-size', type=int, default=1,
                        help='Batch size for training')
     parser.add_argument('--epochs', type=int, default=50,
                        help='Number of training epochs')
@@ -308,7 +333,7 @@ def parse_args():
                        help='Number of workers for data loading')
     
     # Device configuration
-    parser.add_argument('--device', type=str, default="cuda:1",
+    parser.add_argument('--device', type=str, default="cuda:0",
                        help='Device to use for training (e.g., cuda:0, cpu)')
     
     # Data processing parameters
@@ -333,7 +358,7 @@ def parse_args():
                         help='Comma-separated class names to freeze (e.g., NeuralThetaTendency,NeuralKTendency,MLPParameterization). Empty = no freeze')
     parser.add_argument('--freeze-attr', type=str, default=None,
                         help="Optional submodule attribute name to freeze within matched classes (e.g., 'network'). If omitted, freeze the whole matched module")
-    parser.add_argument('--compile', dest='compile', action='store_true', default=True,
+    parser.add_argument('--compile', dest='compile', action='store_true', default=False,
                         help='Enable torch.compile for model (default: enabled)')
     parser.add_argument('--no-compile', dest='compile', action='store_false',
                         help='Disable torch.compile (fallback to eager)')
@@ -376,6 +401,7 @@ if __name__ == '__main__':
         spectrum_dir=args.spectrum_dir,
         wave_nc=args.wave_nc,
         wind_nc=args.wind_nc,
+        altimetry_nc=args.altimetry_nc,  #LWF
         start_date=args.start_date,
         end_date=args.end_date,
         lead_time=args.lead_time,
@@ -480,5 +506,7 @@ if __name__ == '__main__':
         device=device,
         spec_norm=spec_norm,
         input_norm=input_norm,
+        freq_hz=freq,
+        theta_deg=theta,
     )
  

@@ -346,7 +346,7 @@ def parse_args():
     """Parse command line arguments for training configuration"""
     parser = argparse.ArgumentParser(description='Neural Wave Model Training')
     # Source data paths (raw spectrum + ERA5)
-    parser.add_argument('--spectrum-dir', type=str, default=None,
+    parser.add_argument('--spectrum-dir', type=str, default=r'D:\03-WorkingSync\NeuralWave\data\RawSpectrum\Global',
                        help='(Deprecated) Single spectrum directory; prefer --spectrum-dirs for multi-region training')
     parser.add_argument('--spectrum-dirs', type=str, default=None,
                        help='JSON dict mapping region -> spectrum root dir for multi-region training')
