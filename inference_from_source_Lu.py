@@ -822,7 +822,7 @@ if __name__ == '__main__':
     # Inference-only / shared with train defaults where applicable
     parser.add_argument('--model-path', type=str, default=r"saved_models\with_pretrain_model_model_unetParam_c5\best_model.pth", 
                         help='Path to trained model .pth (optional)')
-    parser.add_argument('--config-file', type=str, default="./model_configs/model_unetParam_c5.gin",
+    parser.add_argument('--config-file', type=str, default="./model_configs/.gin",
                         help='Path to gin configuration file')
     parser.add_argument('--results-dir', type=str, default="./saved_models/with_pretrain_model_model_unetParam_c5",
                         help='Output directory for results')
