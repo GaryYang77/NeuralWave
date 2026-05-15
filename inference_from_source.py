@@ -15,10 +15,11 @@ import torch.nn as nn
 import torch.compiler
 from tqdm import tqdm
 import pandas as pd
-from typing import List, Optional, Dict
+from typing import List, Optional, Dict, Tuple
 import logging
 from datetime import datetime
 import gin
+gin.enter_interactive_mode()
 import argparse
 import json
 from utils.norm_utils import load_input_norm
@@ -356,6 +357,16 @@ def _rmse_masked(pred: np.ndarray, label: np.ndarray, mask: np.ndarray):
     se = (pred[valid] - label[valid]) ** 2
     return float(np.sqrt(se.mean())), float(se.sum()), n
 
+
+def _unpack_source_infer_batch(batch):
+    """WaveInferDataset：无高度计 7 项；有 altimetry_nc_path 时为 8 项（多 swh_alt）。"""
+    if len(batch) == 8:
+        spec_input, forcings, bathy, spec_label, swh_alt, mask, sparse_mask, batch_time_strs = batch
+        return spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, swh_alt
+    spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = batch
+    return spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, None
+
+
 def _circular_rmse_deg_masked(pred_deg: np.ndarray, label_deg: np.ndarray, mask: np.ndarray):
     """
     Circular RMSE in degrees using vector method, with mask. Returns (rmse, sum_squared_error, n_samples).
@@ -466,15 +477,15 @@ def run_inference(
     config_file: Optional[str] = None,
     results_dir: Optional[str] = None,
     batch_size: int = 1,
-    lead_time: int = 48,
+    lead_time: int = 24,
     sample_indices: Optional[List[int]] = None,
     create_viz_for_samples: Optional[List[int]] = None,
     save_spectra_samples: Optional[List[int]] = None,
     device_str: str = "cuda:0",
     compile_model: bool = True,
     save_sample_results: bool = False,
-    rescale_forcings: bool = True,
-    norm_stats_path: str = "./data/data_validate_norm_stats.json",
+    rescale_forcings: bool = False,
+    norm_stats_path: str = "./data/data_train_norm_stats.json",
     spectrum_dir: Optional[str] = None,
     wave_nc: Optional[str] = None,
     wind_nc: Optional[str] = None,
@@ -482,6 +493,10 @@ def run_inference(
     end_date: Optional[str] = None,
     input_norm_path: Optional[str] = None,
     output_params: Optional[set[str] | str] = None,
+    lon: Optional[Tuple[float, float]] = None,
+    lat: Optional[Tuple[float, float]] = None,
+    altimetry_nc: Optional[str] = None,
+    num_workers: int = 8,
 ):
     """迁移后的主入口：统一使用新的 dataloader 进行推理。"""
     if not (spectrum_dir and wave_nc and wind_nc and start_date and end_date):
@@ -509,6 +524,10 @@ def run_inference(
         norm_stats_path=norm_stats_path,
         input_norm_path=input_norm_path,
         output_params=output_params_set,
+        lon=lon,
+        lat=lat,
+        altimetry_nc=altimetry_nc,
+        num_workers=num_workers,
     )
 
 
@@ -529,10 +548,14 @@ def run_inference_with_loader(
     compile_model: bool = True,
     save_sample_results: bool = False,
     save_spectra_samples: Optional[List[int]] = None,
-    rescale_forcings: bool = True,
-    norm_stats_path: str = "./data/data_validate_norm_stats.json",
+    rescale_forcings: bool = False,
+    norm_stats_path: str = "./data/data_train_norm_stats.json",
     input_norm_path: Optional[str] = None,
     output_params: Optional[set[str]] = None,
+    lon: Optional[Tuple[float, float]] = None,
+    lat: Optional[Tuple[float, float]] = None,
+    altimetry_nc: Optional[str] = None,
+    num_workers: int = 8,
 ):
     """使用新的 dataloader_window 进行推理，保持原有逻辑与可视化。"""
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
@@ -545,6 +568,8 @@ def run_inference_with_loader(
     if sample_indices is None:
         sample_indices = list(range(0, max(0, total_samples)))
 
+    logger.info(f"Inference spatial subset: lon={lon}, lat={lat}; altimetry_nc={altimetry_nc}")
+
     infer_loader = create_infer_dataloader(
         spectrum_dir=spectrum_dir,
         wave_nc=wave_nc,
@@ -553,25 +578,19 @@ def run_inference_with_loader(
         time_index=time_index,
         lead_time=lead_time,
         batch_size=batch_size,
-        num_workers=0,
+        num_workers=num_workers,
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         sparse_mask_path=None,
+        lon=lon,
+        lat=lat,
+        altimetry_nc_path=altimetry_nc,
     )
 
-    # 构造 ds_info（优先使用数据集暴露的 GRIB lon/lat）
-    first_batch = next(iter(infer_loader))
-    spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = first_batch
-    ds_obj = getattr(infer_loader, 'dataset', None)
-    if ds_obj is not None and hasattr(ds_obj, 'spec_lon') and hasattr(ds_obj, 'spec_lat'):
-        lon_vals = np.asarray(ds_obj.spec_lon)
-        lat_vals = np.asarray(ds_obj.spec_lat)
-    else:
-        lon_vals = np.arange(mask.shape[2])
-        lat_vals = np.arange(mask.shape[3])
+    ds_obj = infer_loader.dataset
     ds_info = {
-        'lon': lon_vals,
-        'lat': lat_vals,
+        'lon': np.asarray(ds_obj.spec_lon),
+        'lat': np.asarray(ds_obj.spec_lat),
         'theta': np.arange(7.5, 352.5 + 15, 15),
         'freq': np.full(30, 0.03453) * (1.1 ** np.arange(0, 30)),
         'num_sequences': len(sample_indices),
@@ -593,7 +612,10 @@ def run_inference_with_loader(
 
     pbar = tqdm(infer_loader, desc="Inference Batches")
     for b_idx, batch in enumerate(pbar):
-        spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = batch
+        spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, swh_alt = _unpack_source_infer_batch(batch)
+
+        start_i = b_idx * batch_size
+        batch_indices = sample_indices[start_i : start_i + spec_input.shape[0]]
 
         batch_data = {
             'spec_ini': spec_input,
@@ -645,12 +667,17 @@ def run_inference_with_loader(
         mwp_rmse, _, _ = _rmse_masked(pred_params['mwp'], label_params['mwp'], mask_exp)
         mwd_rmse, _, _ = _circular_rmse_deg_masked(pred_params['mwd'], label_params['mwd'], mask_exp)
 
-        pbar.set_postfix(start_time=str(batch_time_strs[0]), swh_rmse=f"{swh_rmse:.3f}m", mwd_rmse=f"{mwd_rmse:.2f}°", mwp_rmse=f"{mwp_rmse:.3f}s")
-
-        # 记录本批次的原始样本索引（非连续），用于后续对齐
-        start = b_idx * batch_size
-        end = start + spec_input.shape[0]
-        batch_indices = sample_indices[start:end]
+        postfix = dict(
+            start_time=str(batch_time_strs[0]),
+            swh_rmse=f"{swh_rmse:.3f}m",
+            mwd_rmse=f"{mwd_rmse:.2f}°",
+            mwp_rmse=f"{mwp_rmse:.3f}s",
+        )
+        if swh_alt is not None:
+            alt_np = swh_alt.detach().cpu().numpy()
+            alt_rmse, _, _ = _rmse_masked(pred_params['swh'], alt_np, mask_exp)
+            postfix["swh_alt_rmse"] = f"{alt_rmse:.3f}m"
+        pbar.set_postfix(**postfix)
 
         # actual_times 应该是 [B, L]，因此对单批的时间序列进行按样本复制
         bt = np.array(batch_time_strs)
@@ -684,7 +711,7 @@ def run_inference_with_loader(
                 elif sample_idx in save_spectra_samples:
                     logger.info(f"Skip saving spectra for sample {sample_idx} due to instability (NaNs detected)")
 
-        integral_params_list.append({
+        batch_entry = {
             'indices': batch_indices,
             'predictions': pred_params,
             'labels': label_params,
@@ -692,7 +719,13 @@ def run_inference_with_loader(
             'actual_times': actual_times_b,
             'forcings': forcings.detach().cpu().numpy(),
             'stability': stability_flags,
-        })
+        }
+        if swh_alt is not None:
+            batch_entry['altimetry_swh'] = swh_alt.detach().cpu().numpy()
+        integral_params_list.append(batch_entry)
+
+    if getattr(ds_obj, "ds_alt", None) is not None:
+        ds_obj.ds_alt.close()
 
     save_results_and_visualize(
         params_list=integral_params_list,
@@ -708,25 +741,25 @@ def run_inference_with_loader(
     logger.info("Inference (new dataloader) finished successfully!")
 
 
-def parse_args():
-    parser = argparse.ArgumentParser(description='Neural Wave Model Inference (From Source Data)')
-    parser.add_argument('--data-path', type=str)
-    parser.add_argument('--model-path', type=str, default=None)
-    parser.add_argument('--config-file', type=str)
-    parser.add_argument('--results-dir', type=str)
-    parser.add_argument('--batch-size', type=int, default=8)
-    parser.add_argument('--lead-time', type=int, default=48)
-    parser.add_argument('--device', type=str, default="cuda:0")
-    parser.add_argument('--sample-indices', type=str, default=None)
-    parser.add_argument('--viz-samples', type=str, default=None)
-    parser.add_argument('--save-spectra-samples', type=str, default=None)
-    parser.add_argument('--save-sample-nc', type=bool, default=False)
-    parser.add_argument('--compile', action='store_true', default=True)
-    parser.add_argument('--rescale-forcings', action='store_true')
-    parser.add_argument('--norm-stats-path', type=str, default="./data/data_validate_norm_stats.json")
-    parser.add_argument('--input-norm-path', type=str, default=None)
-    parser.add_argument('--output-params', type=str, default=None, help="Params to save, e.g. 'swh,mwd,stokes' or '{""mwp"", ""mwd"", ""stokes""}'")
-    return parser.parse_args()
+# def parse_args():
+#     parser = argparse.ArgumentParser(description='Neural Wave Model Inference (From Source Data)')
+#     parser.add_argument('--data-path', type=str)
+#     parser.add_argument('--model-path', type=str, default=None)
+#     parser.add_argument('--config-file', type=str)
+#     parser.add_argument('--results-dir', type=str)
+#     parser.add_argument('--batch-size', type=int, default=8)
+#     parser.add_argument('--lead-time', type=int, default=48)
+#     parser.add_argument('--device', type=str, default="cuda:0")
+#     parser.add_argument('--sample-indices', type=str, default=None)
+#     parser.add_argument('--viz-samples', type=str, default=None)
+#     parser.add_argument('--save-spectra-samples', type=str, default=None)
+#     parser.add_argument('--save-sample-nc', type=bool, default=False)
+#     parser.add_argument('--compile', action='store_true', default=True)
+#     parser.add_argument('--rescale-forcings', action='store_true')
+#     parser.add_argument('--norm-stats-path', type=str, default="./data/data_validate_norm_stats.json")
+#     parser.add_argument('--input-norm-path', type=str, default=None)
+#     parser.add_argument('--output-params', type=str, default=None, help="Params to save, e.g. 'swh,mwd,stokes' or '{""mwp"", ""mwd"", ""stokes""}'")
+#     return parser.parse_args()
 
 def parse_sample_indices(indices_str: str, max_samples: int) -> List[int]:
     """Parse sample indices from string format"""
@@ -783,33 +816,58 @@ def _resolve_output_params(output_params: Optional[set[str]]) -> Optional[set[st
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Neural Wave Inference From Source Data')
-    # source loader specific
-    parser.add_argument('--spectrum-dir', type=str, required=True, help='Directory of spectrum NetCDF files')
-    parser.add_argument('--wave-nc', type=str, required=True, help='Path to ERA5 wave NetCDF')
-    parser.add_argument('--wind-nc', type=str, required=True, help='Path to ERA5 wind NetCDF')
-    parser.add_argument('--start-date', type=str, required=True, help='Start datetime, e.g., 2022-01-03 00:00:00')
-    parser.add_argument('--end-date', type=str, required=True, help='End datetime, e.g., 2022-01-07 23:00:00')
+    # Source paths / window — defaults aligned with train_from_source.parse_args()
+    parser.add_argument('--spectrum-dir', type=str, default=r"data/RawSpectrum/Global",
+                        help='Directory of spectrum NetCDF/GRIB files')
+    parser.add_argument('--wave-nc', type=str, default=r"./data/global/ERA5_2022_wave_global.nc",
+                        help='Path to ERA5 wave NetCDF')
+    parser.add_argument('--wind-nc', type=str, default=r"./data/global/ERA5_2022_wind_global.nc",
+                        help='Path to ERA5 wind NetCDF')
+    parser.add_argument('--altimetry-nc', type=str, default=r"./data/altimetry_no_al_merged_2022.nc",
+                        help='Altimetry NetCDF for SWH (pred vs alt RMSE); use empty string to skip')
+    parser.add_argument('--start-date', type=str, default='2022-02-01 00:00:00',
+                        help="Start datetime, e.g. '2022-01-03 00:00:00'")
+    parser.add_argument('--end-date', type=str, default='2022-02-04 23:00:00',
+                        help="End datetime, e.g. '2022-01-07 23:00:00'")
+    parser.add_argument('--lon', type=float, nargs=2, default=(130.0, 160.0),
+                        metavar=('MIN', 'MAX'), help='Longitude range (0–360), same as training')
+    parser.add_argument('--lat', type=float, nargs=2, default=(30.0, 0.0),
+                        metavar=('MAX', 'MIN'), help='Latitude range (max first), same as training')
 
-    # common
+    # Inference-only / shared with train defaults where applicable
     parser.add_argument('--model-path', type=str, default=None, help='Path to trained model .pth (optional)')
-    parser.add_argument('--config-file', type=str, required=True, help='Path to gin config file')
-    parser.add_argument('--results-dir', type=str, required=True, help='Output directory for results')
-    parser.add_argument('--batch-size', type=int, default=1)
-    parser.add_argument('--lead-time', type=int, default=48)
-    parser.add_argument('--device', type=str, default='cuda:0')
-    parser.add_argument('--compile', action='store_true', help='Enable torch.compile')
+    parser.add_argument('--config-file', type=str, default="./model_configs/model_unetParam_c5_norm_wwISdn.gin",
+                        help='Path to gin configuration file')
+    parser.add_argument('--results-dir', type=str, default="./saved_models/model_unetParam_c5_norm_wwISdn",
+                        help='Output directory for results')
+    parser.add_argument('--batch-size', type=int, default=1, help='Batch size')
+    parser.add_argument('--lead-time', type=int, default=48, help='Lead time steps')
+    parser.add_argument('--device', type=str, default="cuda:0", help='Device, e.g. cuda:0 or cpu')
+    parser.add_argument('--compile', dest='compile', action='store_true', default=True,
+                        help='Enable torch.compile (default: on; same pattern as train_from_source)')
     parser.add_argument('--save-sample-nc', action='store_true', help='Save per-sample integral params NetCDF')
-    parser.add_argument('--rescale-forcings', action='store_true', help='Use raw normalized forcing values (no denorm)')
-    parser.add_argument('--norm-stats-path', type=str, default='./data/data_validate_norm_stats.json')
-    parser.add_argument('--input-norm-path', type=str, default=None, help='Path to input normalization stats JSON (mean/std)')
+    parser.add_argument('--rescale-forcings', action='store_true',
+                        help='Use normalized forcing values (same flag semantics as training)')
+    parser.add_argument('--norm-stats-path', type=str, default="./data/data_train_norm_stats.json",
+                        help='Normalization statistics JSON (training default path)')
+    parser.add_argument('--input-norm-path', type=str, default=None,
+                        help='Parameterization input normalization stats JSON')
+    parser.add_argument('--num-workers', type=int, default=8,
+                        help='DataLoader workers (same default as training)')
 
     # indices
     parser.add_argument('--sample-indices', type=str, default=None, help="Indices format 'start:end:step' or 'i,j,k'")
     parser.add_argument('--viz-samples', type=str, default=None, help='Samples for detailed visualizations')
     parser.add_argument('--save-spectra-samples', type=str, default=None, help='Samples to save full spectra NetCDF')
-    parser.add_argument('--output-params', type=str, default=None, help="Params to save, e.g. 'swh,mwd,stokes' or '{""mwp"", ""mwd"", ""stokes""}'")
+    parser.add_argument('--output-params', type=str, default=None, help="Params to save, e.g. 'swh,mwd,stokes'")
 
     args = parser.parse_args()
+
+    _alt_raw = (args.altimetry_nc or "").strip()
+    alt_nc = _alt_raw if _alt_raw else None
+
+    lon_arg = tuple(args.lon)
+    lat_arg = tuple(args.lat)
 
     # derive indices lists if provided
     sample_indices = parse_sample_indices(args.sample_indices, max_samples=10**9) if args.sample_indices else None
@@ -839,4 +897,8 @@ if __name__ == '__main__':
         wind_nc=args.wind_nc,
         start_date=args.start_date,
         end_date=args.end_date,
+        lon=lon_arg,
+        lat=lat_arg,
+        altimetry_nc=alt_nc,
+        num_workers=args.num_workers,
     )

@@ -99,7 +99,7 @@ def load_spec_norm_params(path: str | None, device: torch.device):
     }
 
 
-def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None, input_norm=None, freq_hz=None, theta_deg=None):
+def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None, input_norm=None, freq_hz=None, theta_deg=None, swh_weight=0.00):
     logger.info("Starting Model Training with Performance Profiling")
     model.to(device)
     loss_func = nn.MSELoss(reduction='none')
@@ -185,25 +185,57 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
 
                 loss1 = loss_func(torch.masked_select(spec_output_rollout, loss_mask), torch.masked_select(spec_label, loss_mask)).mean()
                 #by LWF
-                swh_mask = torch.isinf(swh_label)
+                swh_label = swh_label.flip(-1) #by LWF ,容易错！
+                swh_mask = torch.isfinite(swh_label)
                 
                 df = model.metadata['DFreq']
                 dtheta = model.metadata['DTH']
                 swh_output_rollout = 4* torch.sqrt( torch.sum(spec_output_rollout * df * dtheta,axis=(-1,-2)))
                 
                 swh_spec_label = 4* torch.sqrt( torch.sum(spec_label * df * dtheta,axis=(-1,-2)))
-                from matplotlib.pyplot import pcolor,colorbar,show,subplot
-                #pcolor(swh_output_rollout[0,2].detach().cpu().numpy(),vmin=0,vmax=1);colorbar();show()
-                subplot(121)
-                pcolor(swh_spec_label[0,2].detach().cpu().numpy().transpose()[::-1],vmin=0,vmax=8);colorbar();
-                subplot(122)
-                pcolor(swh_output_rollout[0,2].detach().cpu().numpy().transpose()[::-1],vmin=0,vmax=8);colorbar();show()
                 
                 loss2 = loss_func(torch.masked_select(swh_output_rollout, swh_mask), torch.masked_select(swh_label, swh_mask)).mean()
+                #loss2 = loss_func(swh_output_rollout[swh_mask], swh_label[swh_mask])
+                
                 if torch.isnan(loss2):
-                    loss2 = 0
+                    loss2 = torch.tensor(0)
+                    
+                import matplotlib.pyplot as plt
+                
+                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+
+                z1 = swh_spec_label[0, 2].detach().cpu().numpy().T[::-1]
+                im1 = ax1.pcolor(z1, vmin=0, vmax=8, cmap="viridis")
+                loss_swh = loss_func(torch.masked_select(swh_spec_label, swh_mask), 
+                                     torch.masked_select(swh_label, swh_mask)).mean()
+                ax1.set_title(f"Label, loss_swh={loss_swh.item():.4f}")
+                fig.colorbar(im1, ax=ax1)
+                
+                z2 = swh_output_rollout[0, 2].detach().cpu().numpy().T[::-1]    #by LWF ,容易错！         
+                im2 = ax2.pcolor(z2, vmin=0, vmax=8, cmap="viridis")
+                m = torch.isfinite(swh_label[0, 2]).detach().cpu().numpy()
+                xi, yi = np.where(m)
+                ax2.scatter(xi, m.shape[1]-yi, c=swh_label[0,2, xi, yi].detach().cpu().numpy(), vmin=0, vmax=8, cmap="viridis", s=50,edgecolors='white')
+                fig.colorbar(im2, ax=ax2) #by LWF ,容易错！
+                
+                v = np.where(np.isfinite(swh_label.detach().cpu().numpy()))
+                ax2.set_title(f"NSWM, loss2={loss2.item():.4f}, valid_pts={len(v[1])}")
+                
+                iax = ax1.inset_axes([0.08, 0.68, 0.3, 0.3])
+                iax.scatter(torch.masked_select(swh_label, swh_mask).detach().cpu().numpy(), 
+                            torch.masked_select(swh_spec_label, swh_mask).detach().cpu().numpy(), s=1, alpha=0.5)
+                
+                iax = ax2.inset_axes([0.08, 0.68, 0.3, 0.3])
+                iax.scatter(torch.masked_select(swh_label, swh_mask).detach().cpu().numpy(), 
+                            torch.masked_select(swh_output_rollout, swh_mask).detach().cpu().numpy(), s=1, alpha=0.5)
+                
+                fig.suptitle(time_strs[2])
+                
+                plt.tight_layout()
+                plt.show()
+           
                 #by LWF
-                loss  = loss1 + loss2
+                loss  = loss1 + swh_weight * loss2
             
             train_loss_sum += loss.item()
 
@@ -214,7 +246,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
             
-            pbar.set_postfix(loss=f"{loss.item():.6f}",lr=f"{scheduler.get_last_lr()[0]:.1e}")
+            pbar.set_postfix(loss1=f"{loss1.item():.6f}",loss2=f"{loss2.item():.6f}")
             
         profiler.report()
 
@@ -223,6 +255,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         # --- 验证部分 (保持不变，它不在 profiler 的监控范围内) ---
         model.eval()
         val_loss_sum = 0
+        #by LWF
+        val_swh_loss_sum = 0
+        #by LWF
         with torch.no_grad():
             # 为了性能，验证集也可以用 Prefetcher
             val_prefetcher = Prefetcher(val_loader, device)
@@ -264,15 +299,69 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                 loss_v = loss_v.mean()
                 val_loss_sum += loss_v.item()
 
+                #by LWF
+                # 有效波高（谱积分）验证，与训练段 loss2 一致
+                swh_label_v = swh_label_v.flip(-1)
+                swh_mask_v = torch.isfinite(swh_label_v)
+                df_v = model.metadata['DFreq']
+                dtheta_v = model.metadata['DTH']
+                swh_output_rollout_v = 4* torch.sqrt( torch.sum(spec_output_rollout_v * df_v * dtheta_v,axis=(-1,-2)))
+                swh_spec_label_v = 4* torch.sqrt( torch.sum(spec_label_v * df_v * dtheta_v,axis=(-1,-2)))
+                loss_swh_v = loss_func(torch.masked_select(swh_output_rollout_v, swh_mask_v), torch.masked_select(swh_label_v, swh_mask_v)).mean()
+                if torch.isnan(loss_swh_v):
+                    loss_swh_v = torch.tensor(0.0, device=device)
+                import matplotlib.pyplot as plt
+                #import pcolor, scatter, colorbar, show, subplot, title
+                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+
+                z1 = swh_spec_label_v[0, 2].detach().cpu().numpy().T[::-1]
+                im1 = ax1.pcolor(z1, vmin=0, vmax=8, cmap="viridis")
+                loss_swh = loss_func(torch.masked_select(swh_spec_label_v, swh_mask_v), 
+                                     torch.masked_select(swh_label_v, swh_mask_v)).mean()
+                ax1.set_title(f"Label, loss_swh={loss_swh.item():.4f}")
+                fig.colorbar(im1, ax=ax1)
+                
+                z2 = swh_output_rollout_v[0, 2].detach().cpu().numpy().T[::-1]    #by LWF ,容易错！         
+                im2 = ax2.pcolor(z2, vmin=0, vmax=8, cmap="viridis")
+                m = torch.isfinite(swh_label_v[0, 2]).detach().cpu().numpy()
+                xi, yi = np.where(m)
+                ax2.scatter(xi, m.shape[1]-yi, c=swh_label_v[0,2, xi, yi].detach().cpu().numpy(), vmin=0, vmax=8, cmap="viridis", s=50,edgecolors='white')
+                fig.colorbar(im2, ax=ax2) #by LWF ,容易错！
+                
+                v = np.where(np.isfinite(swh_label_v.detach().cpu().numpy()))
+                ax2.set_title(f"NSWM, loss2={loss_swh_v.item():.4f}, valid_pts={len(v[1])}")
+                
+                iax = ax1.inset_axes([0.08, 0.68, 0.3, 0.3])
+                iax.scatter(torch.masked_select(swh_label_v, swh_mask_v).detach().cpu().numpy(), 
+                            torch.masked_select(swh_spec_label_v, swh_mask_v).detach().cpu().numpy(), s=1, alpha=0.5)
+                
+                iax = ax2.inset_axes([0.08, 0.68, 0.3, 0.3])
+                iax.scatter(torch.masked_select(swh_label_v, swh_mask_v).detach().cpu().numpy(), 
+                            torch.masked_select(swh_output_rollout_v, swh_mask_v).detach().cpu().numpy(), s=1, alpha=0.5)
+                
+                fig.suptitle(time_strs_v[2])
+                
+                plt.tight_layout()
+                plt.show()
+                val_swh_loss_sum += loss_swh_v.item()
+                #by LWF
+
         epoch_val_loss = val_loss_sum / len(val_loader)
-        
+        epoch_val_swh_loss = val_swh_loss_sum / len(val_loader)     #by LWF
+        total_val_loss = epoch_val_loss +  epoch_val_swh_loss
+
         train_losses.append(epoch_train_loss)
         val_losses.append(epoch_val_loss)
         learning_rates.append(scheduler.get_last_lr()[0])
-        logger.info(f"Epoch {epoch+1} Summary: Train Loss: {epoch_train_loss:.6f}, Val Loss: {epoch_val_loss:.6f}")
+        #by LWF
+        logger.info(
+            f"Epoch {epoch+1} Summary: Train Loss: {epoch_train_loss:.6f}, "
+            f"Val Loss: {epoch_val_loss:.6f}, Val SWH MSE: {epoch_val_swh_loss:.6f}"
+        )
+        #by LWF
         
-        if epoch_val_loss < best_val_loss:
-            best_val_loss = epoch_val_loss
+        if total_val_loss < best_val_loss: #改成了total loss
+            best_val_loss = total_val_loss #改成了total loss
             model_path = os.path.join(save_dir, 'best_model.pth')
             torch.save(model.state_dict(), model_path)
             logger.info(f"Validation loss improved to {best_val_loss:.6f}. Model saved to {model_path}")
@@ -307,15 +396,20 @@ def parse_args():
                        help='Path to ERA5 wind NetCDF')
     parser.add_argument('--altimetry-nc', type=str, default=r"./data/altimetry_no_al_merged_2022.nc",
                        help='Path to altimetry NetCDF (optional, default = None)')  #LWF
-    parser.add_argument('--start-date', type=str, default='2022-01-03 00:00:00',
+    parser.add_argument('--start-date', type=str, default='2022-01-01 00:00:00',
                        help="Start datetime, e.g., '2022-01-03 00:00:00'")
-    parser.add_argument('--end-date', type=str, default='2022-01-03 12:00:00',
+    parser.add_argument('--end-date', type=str, default='2022-01-03 23:00:00',
                        help="End datetime, e.g., '2022-01-07 23:00:00'")
-    parser.add_argument('--config-file', type=str, default="./model_configs/model_unetParam_c5_norm_wwISdn.gin",
+    parser.add_argument('--config-file', type=str, default="./model_configs/model_unetParam_c5.gin",
                        help='Path to gin configuration file')
-    parser.add_argument('--save-dir', type=str, default=None,
+    parser.add_argument('--save-dir', type=str, default='saved_models/with_pretrain_model_model_unetParam_c5',
                        help='Directory to save model (auto-generated if not specified)')
-
+    parser.add_argument('--checkpoint', type=str, default=r'saved_models\pre_trained\pretrained_SCS_Yang_best_model.pth',
+                    help='Checkpoint of pretrained network if Continue Training is needed.')
+    parser.add_argument('--lon', type=float, default=(110, 140), help='Longitude range in (0, 360')
+    parser.add_argument('--lat', type=float, default=(30,  0), help='Latitude range in (max!, min)')
+    parser.add_argument('--swh-weight', type=float, default=0.01,
+                       help='Weight for SWH (integral) loss term: loss = loss_spectrum + swh_weight * loss_swh')
     # Training parameters
     parser.add_argument('--lead-time', type=int, default=3,
                        help='Lead time for prediction')
@@ -352,25 +446,25 @@ def parse_args():
                         help='Global random seed for reproducibility')
     parser.add_argument('--deterministic', action='store_true',
                         help='Enable deterministic algorithms (may impact performance)')
-    parser.add_argument('--checkpoint', type=str, default=None,
-                    help='Checkpoint of pretrained network if Continue Training is needed.')
     parser.add_argument('--freeze-classes', type=str, default="",
                         help='Comma-separated class names to freeze (e.g., NeuralThetaTendency,NeuralKTendency,MLPParameterization). Empty = no freeze')
     parser.add_argument('--freeze-attr', type=str, default=None,
                         help="Optional submodule attribute name to freeze within matched classes (e.g., 'network'). If omitted, freeze the whole matched module")
     parser.add_argument('--compile', dest='compile', action='store_true', default=False,
                         help='Enable torch.compile for model (default: enabled)')
-    parser.add_argument('--no-compile', dest='compile', action='store_false',
-                        help='Disable torch.compile (fallback to eager)')
     parser.add_argument('--cache-root', type=str, default=None,
                         help='Cache root directory; default: <repo parent>/cache_from_source')
-    
+   
     return parser.parse_args()
 
 if __name__ == '__main__':
     args = parse_args()
     # Set seeds before any randomness (added)
     set_global_seed(args.seed, deterministic=args.deterministic)
+
+    # Normalize lon/lat range to tuple form (requested)
+    lon = args.lon if args.lon is not None else None
+    lat = args.lat if args.lat is not None else None
 
     # Set up save directory
     if args.save_dir is None:
@@ -383,6 +477,7 @@ if __name__ == '__main__':
     logger.info(f"Using device: {device}")
     logger.info(f"Training configuration: {vars(args)}")
     logger.info(f"Seeding with seed={args.seed}, deterministic={args.deterministic}")  # added
+    logger.info(f"Spatial subset: lon={lon}, lat={lat}")
     
     logger.info(f"Loading gin config from {args.config_file}")
     gin.clear_config()
@@ -401,7 +496,9 @@ if __name__ == '__main__':
         spectrum_dir=args.spectrum_dir,
         wave_nc=args.wave_nc,
         wind_nc=args.wind_nc,
-        altimetry_nc=args.altimetry_nc,  #LWF
+        altimetry_nc=args.altimetry_nc,  #by LWF
+        lon=args.lon,                    #by LWF    
+        lat=args.lat,                    #by LWF
         start_date=args.start_date,
         end_date=args.end_date,
         lead_time=args.lead_time,
@@ -476,6 +573,8 @@ if __name__ == '__main__':
     
     if args.checkpoint is not None:
         state_dict = torch.load(args.checkpoint, map_location=device)
+        prefix = "_orig_mod." #去除前缀
+        state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
         model.load_state_dict(state_dict)
         logger.info(f"Loaded checkpoint from {args.checkpoint} to continue training.")
     logger.info("Wave environment parameters set successfully")
@@ -508,5 +607,6 @@ if __name__ == '__main__':
         input_norm=input_norm,
         freq_hz=freq,
         theta_deg=theta,
+        swh_weight=args.swh_weight, #by LWF
     )
  

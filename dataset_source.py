@@ -22,6 +22,7 @@ class WaveSequenceDataset(Dataset):
                  time_index,              # Pandas 时间轴
                  lead_time=1,
                  altimetry_nc_path=None,  # 高度计数据， LWF
+                 lon=None, lat=None,      # 经纬度, by LWF
                  rescale_forcings=False,
                  norm_stats_path=None,
                  sparse_mask_path=None):
@@ -33,12 +34,14 @@ class WaveSequenceDataset(Dataset):
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
         self.sparse_mask_path = sparse_mask_path
-
+        
         # 1. 打开原始 ERA5 文件 (Lazy Loading)
         # 对应 process_source_data: wave_ds = nc.Dataset(wave_ncdata), wind_ds = ...
         self.ds_wave = xr.open_dataset(wave_nc_path)
         self.ds_wind = xr.open_dataset(wind_nc_path)
         self.altimetry_nc_path = altimetry_nc_path #by LWF
+        self.lon = slice(lon[0],lon[1])
+        self.lat = slice(lat[0],lat[1])
         # 2. 建立谱目录索引（自动识别 GRIB 或 NC 结构）
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
@@ -154,6 +157,7 @@ class WaveSequenceDataset(Dataset):
             with xr.open_dataset(sample_file, engine='cfgrib', backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds_spec:
                 if 'longitude' in ds_spec.coords: ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords: ds_spec = ds_spec.rename({'latitude': 'lat'})
+                ds_spec = ds_spec.sel(lon=self.lon, lat=self.lat) #by LWF，关键点，这里选择范围即可，注意lat是上下翻转的
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
@@ -526,6 +530,9 @@ class WaveInferDataset(Dataset):
         rescale_forcings=False,
         norm_stats_path=None,
         sparse_mask_path=None,
+        lon=None,
+        lat=None,
+        altimetry_nc_path=None,
     ):
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
@@ -534,6 +541,12 @@ class WaveInferDataset(Dataset):
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
         self.sparse_mask_path = sparse_mask_path
+        self.altimetry_nc_path = altimetry_nc_path
+
+        self._spatial_subset = lon is not None and lat is not None
+        if self._spatial_subset:
+            self.lon = slice(lon[0], lon[1])
+            self.lat = slice(lat[0], lat[1])
 
         # Lazy load ERA5 sources
         self.ds_wave = xr.open_dataset(wave_nc_path)
@@ -555,6 +568,10 @@ class WaveInferDataset(Dataset):
         self.sparse_mask_ds = None
         if self.sparse_mask_path:
             self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
+
+        self.ds_alt = None
+        if self.altimetry_nc_path:
+            self.ds_alt = xr.open_dataset(self.altimetry_nc_path)
 
     def _detect_and_build_spec_map(self):
         root = self.spectrum_root_dir
@@ -617,7 +634,11 @@ class WaveInferDataset(Dataset):
         raw_lat = self.ds_wave['latitude'].values
         raw_lon = self.ds_wave['longitude'].values
 
-        # Probe one sample to get spectrum lon/lat
+        if self._spatial_subset:
+            self._align_spatial_grids_with_lonlat(raw_lat, raw_lon)
+            return
+
+        # Probe one sample to get spectrum lon/lat (full overlap, no user bbox)
         if self.spec_mode == 'grib':
             sample_file = None
             for key in sorted(self.grib_dir_map.keys()):
@@ -658,28 +679,9 @@ class WaveInferDataset(Dataset):
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
-        # Expose for ds_info
         self.spec_lon = s_lon
         self.spec_lat = s_lat
 
-        # Longitude convention reconciliation (0–360 vs -180–180)
-        spec_lon_vals = s_lon
-        forc_lon_vals = raw_lon
-        target_is_360 = np.nanmax(spec_lon_vals) > 180.0
-        forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
-        # Following Operator is masked as we found that the order of lon are the same actually.
-        # if forc_is_360 != target_is_360:
-        #     def convert_and_sort(ds):
-        #         if target_is_360:
-        #             new_lon = np.mod(ds['longitude'], 360.0)
-        #         else:
-        #             new_lon = ((ds['longitude'] + 180.0) % 360.0) - 180.0
-        #         return ds.assign_coords(longitude=new_lon).sortby('longitude')
-        #     self.ds_wave = convert_and_sort(self.ds_wave)
-        #     self.ds_wind = convert_and_sort(self.ds_wind)
-        #     raw_lon = self.ds_wave['longitude'].values
-
-        # Intersections
         lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
         lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
         lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
@@ -687,7 +689,98 @@ class WaveInferDataset(Dataset):
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("Spatial grids do not overlap!")
 
-        # Slices
+        self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
+        self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
+        self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
+        self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
+        self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
+        self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+
+    def _align_spatial_grids_with_lonlat(self, raw_lat, raw_lon):
+        """Match WaveSequenceDataset: user lon/lat slices + ERA5/spectrum overlap + aligned spec_lon/spec_lat."""
+        if self.spec_mode == 'grib':
+            sample_file = None
+            for key in sorted(self.grib_dir_map.keys()):
+                files = [f for f in os.listdir(self.grib_dir_map[key]) if f.endswith('.grib')]
+                if files:
+                    sample_file = os.path.join(self.grib_dir_map[key], files[0])
+                    break
+            if not sample_file:
+                raise FileNotFoundError("No GRIB files found.")
+            with xr.open_dataset(sample_file, engine='cfgrib', backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds_spec:
+                if 'longitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'longitude': 'lon'})
+                if 'latitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'latitude': 'lat'})
+                ds_spec = ds_spec.sel(lon=self.lon, lat=self.lat)
+                s_lon = ds_spec['lon'].values
+                s_lat = ds_spec['lat'].values
+                self.target_spec_shape = (len(s_lon), len(s_lat))
+        else:
+            sample_file = None
+            for ydir in sorted(self.nc_year_dirs):
+                day_dirs = [d for d in os.listdir(ydir) if os.path.isdir(os.path.join(ydir, d))]
+                day_dirs.sort()
+                for d in day_dirs:
+                    files = [f for f in os.listdir(os.path.join(ydir, d)) if f.endswith('.nc')]
+                    files.sort()
+                    if files:
+                        sample_file = os.path.join(ydir, d, files[0])
+                        break
+                if sample_file:
+                    break
+            if not sample_file:
+                raise FileNotFoundError("No NC spectrum files found.")
+            with xr.open_dataset(sample_file) as ds_spec:
+                if 'longitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'longitude': 'lon'})
+                if 'latitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'latitude': 'lat'})
+                s_lon = ds_spec['lon'].values
+                s_lat = ds_spec['lat'].values
+                self.target_spec_shape = (len(s_lon), len(s_lat))
+
+        self.spec_lon_full = s_lon
+        self.spec_lat_full = s_lat
+
+        spec_lon_vals = s_lon
+        forc_lon_vals = raw_lon
+        target_is_360 = np.nanmax(spec_lon_vals) > 180.0
+        forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
+
+        if forc_is_360 != target_is_360:
+
+            def convert_and_sort(ds):
+                lon_key = 'lon' if 'lon' in ds.coords else 'longitude' if 'longitude' in ds.coords else None
+                if lon_key is None:
+                    raise KeyError("Dataset missing longitude coordinate")
+                if target_is_360:
+                    new_lon = np.mod(ds[lon_key], 360.0)
+                else:
+                    new_lon = ((ds[lon_key] + 180.0) % 360.0) - 180.0
+                return ds.assign_coords({lon_key: new_lon}).sortby(lon_key)
+
+            self.ds_wave = convert_and_sort(self.ds_wave)
+            self.ds_wind = convert_and_sort(self.ds_wind)
+            lon_key_wave = 'lon' if 'lon' in self.ds_wave.coords else 'longitude'
+            raw_lon = self.ds_wave[lon_key_wave].values
+
+        lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
+        lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
+        lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
+        lat_max = min(np.nanmax(raw_lat), np.nanmax(s_lat))
+        if not (lon_min < lon_max and lat_min < lat_max):
+            raise ValueError("Spatial grids do not overlap!")
+
+        self.spec_lon_aligned = self.spec_lon_full[(self.spec_lon_full >= lon_min) & (self.spec_lon_full <= lon_max)]
+        self.spec_lat_aligned = self.spec_lat_full[(self.spec_lat_full >= lat_min) & (self.spec_lat_full <= lat_max)]
+        if self.spec_lon_aligned.size == 0:
+            self.spec_lon_aligned = self.spec_lon_full
+        if self.spec_lat_aligned.size == 0:
+            self.spec_lat_aligned = self.spec_lat_full
+        self.spec_lon = self.spec_lon_aligned
+        self.spec_lat = self.spec_lat_aligned
+
         self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
         self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
         self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
@@ -852,15 +945,43 @@ class WaveInferDataset(Dataset):
         ts_slice = self.time_index[global_idx + 1 : global_idx + self.lead_time + 1]
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
-        return (
+        swh_alt = None
+        if self.ds_alt is not None:
+            lat_coord = self.ds_alt["latitude"] if "latitude" in self.ds_alt.coords else self.ds_alt["lat"]
+            if lat_coord.values[-1] > lat_coord.values[0]:
+                lat_slice = slice(self.u_lat_slice.stop, self.u_lat_slice.start)
+            else:
+                lat_slice = self.u_lat_slice
+            lon_nm = "longitude" if "longitude" in self.ds_alt.coords else "lon"
+            lat_nm = "latitude" if "latitude" in self.ds_alt.coords else "lat"
+            tv = "time" if "time" in self.ds_alt.coords else "valid_time"
+            swh_alt = (
+                self.ds_alt["swh"]
+                .sel(
+                    **{
+                        tv: slice(start_time, end_time),
+                        lon_nm: self.u_lon_slice,
+                        lat_nm: lat_slice,
+                    }
+                )
+                .values
+            )
+            swh_alt = swh_alt.transpose(0, 2, 1)
+
+        core = (
             torch.from_numpy(np.nan_to_num(spec_input)).float(),
             torch.from_numpy(forcings[0:self.lead_time]).float(),
             torch.from_numpy(bathy_final).float(),
             torch.from_numpy(np.nan_to_num(spec_label)).float(),
+        )
+        if swh_alt is not None:
+            core += (torch.from_numpy(np.nan_to_num(swh_alt)).float(),)
+        core += (
             torch.from_numpy(mask_final).bool(),
             torch.from_numpy(s_mask).bool(),
             time_strs,
         )
+        return core
 
     def __len__(self):
         return len(self.indices)
