@@ -889,7 +889,21 @@ def run_e2e_inference(
     resolved_output = _resolve_output_params(output_params)
     logger.info(f"IWP save format: {save_as}")
 
-    # 5.5 Precompute Stokes drift weights (bathymetry is static; compute once to avoid per-step Newton iteration)
+    # 6. Build time axis
+    effective_start = pd.Timestamp(start_date)
+    effective_end = pd.Timestamp(end_date)
+
+    # 7. Get initial field
+    if checkpoint_ini_state:
+        spec_next, ckpt_ts = _load_checkpoint_spectrum(checkpoint_ini_state, device)
+        effective_start = ckpt_ts
+        logger.info(f"Resuming from checkpoint: {checkpoint_ini_state}, start_date overridden to {effective_start}")
+    else:
+        logger.info(f"Loading initial spectrum from source for {effective_start}")
+        spec_next = provider.load_initial_spectrum(effective_start)
+
+    # 7.5 Precompute Stokes drift weights after the effective start time is known.
+    # Bathymetry is static; compute once to avoid per-step Newton iteration.
     stokes_cache: Optional[Dict[str, np.ndarray]] = None
     try:
         with _nc_read_lock:
@@ -903,19 +917,6 @@ def run_e2e_inference(
     except Exception as e:
         logger.warning(f"Failed to precompute Stokes weights, will fallback to per-step Newton: {e}")
         stokes_cache = None
-
-    # 6. Build time axis
-    effective_start = pd.Timestamp(start_date)
-    effective_end = pd.Timestamp(end_date)
-
-    # 7. Get initial field
-    if checkpoint_ini_state:
-        spec_next, ckpt_ts = _load_checkpoint_spectrum(checkpoint_ini_state, device)
-        effective_start = ckpt_ts
-        logger.info(f"Resuming from checkpoint: {checkpoint_ini_state}, start_date overridden to {effective_start}")
-    else:
-        logger.info(f"Loading initial spectrum from source for {effective_start}")
-        spec_next = provider.load_initial_spectrum(effective_start)
 
     time_steps = pd.date_range(start=effective_start, end=effective_end, freq='H')
     total_steps = len(time_steps) - 1  # first is initial state

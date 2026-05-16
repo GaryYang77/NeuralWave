@@ -203,6 +203,10 @@ test_data/
 !test_data/.gitkeep
 !data/.gitkeep
 
+# Keep bundled demo data trackable while large data remains ignored.
+!examples/data/
+!examples/data/**
+
 # Weights & Biases
 wandb/
 
