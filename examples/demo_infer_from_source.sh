@@ -9,6 +9,7 @@ cd "$REPO_DIR"
 SPECTRUM_DIR="./examples/data/wave_spectrum_nc_2022_demo"
 WAVE_NC="./examples/data/environ_forcings/ERA5_2022_wave_fujian_demo.nc"
 WIND_NC="./examples/data/environ_forcings/ERA5_2022_wind_fujian_demo.nc"
+ALTIMETRY_NC="./examples/data/altimetry_no_al_merged_2022_demo.nc"
 
 START_DATE="2022-01-02 00:00:00"
 END_DATE="2022-01-03 23:00:00"
@@ -38,6 +39,9 @@ echo "Running demo inference_from_source..."
   --spectrum-dir "$SPECTRUM_DIR" \
   --wave-nc "$WAVE_NC" \
   --wind-nc "$WIND_NC" \
+  --altimetry-nc "$ALTIMETRY_NC" \
+  --lon 108 126 \
+  --lat 32 10 \
   --start-date "$START_DATE" \
   --end-date "$END_DATE" \
   --config-file "$CONFIG_FILE" \

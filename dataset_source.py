@@ -6,22 +6,23 @@ import xarray as xr
 import torch
 from torch.utils.data import Dataset
 import warnings
-
 # 忽略非关键警告
 warnings.filterwarnings("ignore")
 
 class WaveSequenceDataset(Dataset):
-    def __init__(self, 
+    def __init__(self,
                  spectrum_root_dir,       # 谱数据根目录（可为 GRIB 月度结构或 NC 日/小时结构）
                  wave_nc_path,            # 原始 ERA5 Wave NC (0.5deg)
                  wind_nc_path,            # 原始 ERA5 Wind NC (0.25deg)
                  indices,                 # 时间索引
                  time_index,              # Pandas 时间轴
                  lead_time=1,
+                 altimetry_nc_path=None,  # 高度计数据， LWF
+                 lon=None, lat=None,      # 经纬度, by LWF
                  rescale_forcings=False,
                  norm_stats_path=None,
                  sparse_mask_path=None):
-        
+
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
         self.indices = indices
@@ -34,7 +35,12 @@ class WaveSequenceDataset(Dataset):
         # 对应 process_source_data: wave_ds = nc.Dataset(wave_ncdata), wind_ds = ...
         self.ds_wave = xr.open_dataset(wave_nc_path)
         self.ds_wind = xr.open_dataset(wind_nc_path)
-        
+        self.altimetry_nc_path = altimetry_nc_path
+        self.ds_alt = xr.open_dataset(altimetry_nc_path) if altimetry_nc_path else None
+        self._spatial_subset = lon is not None and lat is not None
+        if self._spatial_subset:
+            self.lon = slice(lon[0], lon[1])
+            self.lat = slice(lat[0], lat[1])
         # 2. 建立谱目录索引（自动识别 GRIB 或 NC 结构）
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
@@ -135,7 +141,7 @@ class WaveSequenceDataset(Dataset):
         # 对应 ERA5_2022_wave_global.nc
         raw_lat = self.ds_wave['latitude'].values
         raw_lon = self.ds_wave['longitude'].values
-        
+
         # --- B. 获取 Spectrum 的坐标（GRIB 或 NC） ---
         # 读取一个样本文件
         if self.spec_mode == 'grib':
@@ -150,6 +156,9 @@ class WaveSequenceDataset(Dataset):
             with xr.open_dataset(sample_file, engine='cfgrib', backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds_spec:
                 if 'longitude' in ds_spec.coords: ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords: ds_spec = ds_spec.rename({'latitude': 'lat'})
+
+                if self._spatial_subset:
+                    ds_spec = ds_spec.sel(lon=self.lon, lat=self.lat) #by LWF，关键点，这里选择范围即可，注意lat是上下翻转的
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
@@ -173,6 +182,8 @@ class WaveSequenceDataset(Dataset):
             with xr.open_dataset(sample_file) as ds_spec:
                 if 'longitude' in ds_spec.coords: ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords: ds_spec = ds_spec.rename({'latitude': 'lat'})
+                if self._spatial_subset:
+                    ds_spec = ds_spec.sel(lon=self.lon, lat=self.lat)
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
@@ -185,14 +196,14 @@ class WaveSequenceDataset(Dataset):
         # 逻辑完全复刻 merge_ForcingsAndSpectra.py
         spec_lon_vals = s_lon
         forc_lon_vals = raw_lon
-        
+
         target_is_360 = np.nanmax(spec_lon_vals) > 180.0
         forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
-        
+
         if forc_is_360 != target_is_360:
             print(f"  - Logic Mismatch detected: Spec(>180? {target_is_360}) vs Forcing(>180? {forc_is_360})")
             print("  - Converting Forcings Longitude to match Spectrum...")
-            
+
             def convert_and_sort(ds):
                 lon_key = 'lon' if 'lon' in ds.coords else 'longitude' if 'longitude' in ds.coords else None
                 if lon_key is None:
@@ -206,7 +217,7 @@ class WaveSequenceDataset(Dataset):
             # 对 Wave 和 Wind 同时应用转换
             self.ds_wave = convert_and_sort(self.ds_wave)
             self.ds_wind = convert_and_sort(self.ds_wind)
-            
+
             # 更新 raw_lon 用于后续计算
             lon_key_wave = 'lon' if 'lon' in self.ds_wave.coords else 'longitude'
             raw_lon = self.ds_wave[lon_key_wave].values
@@ -241,7 +252,7 @@ class WaveSequenceDataset(Dataset):
         self.spec_lat = self.spec_lat_aligned
 
         # --- D. 生成切片 ---
-        
+
         # 1. 针对 Spectrum GRIB
         self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
         self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
@@ -249,7 +260,7 @@ class WaveSequenceDataset(Dataset):
         # 2. 针对 ERA5 Wave (0.5度)
         self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
         self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
-        
+
         # 3. 针对 ERA5 Wind (0.25度) - 关键步骤
         # Wind 的分辨率是 Wave 的2倍。
         # 我们利用 xarray 的 .sel(slice) 这里的数值选择特性，直接传数值范围即可！
@@ -299,7 +310,7 @@ class WaveSequenceDataset(Dataset):
 
     def __getitem__(self, idx):
         global_idx = self.indices[idx]
-        
+
         # =======================================================
         # Part 1: 读取 Spectrum (GRIB)
         # =======================================================
@@ -307,12 +318,12 @@ class WaveSequenceDataset(Dataset):
         for i in range(self.lead_time + 1):
             ts = self.time_index[global_idx + i]
             path = self._get_spec_path(ts)
-            
+
             # 默认填充 (防止文件缺失)
             # 假设 shape 是 (Lat, Lon, Dir, Freq)，稍后转置
             # 这里的 shape 最好在 init 里存一下，这里简化处理
             frame_val = None
-            
+
             if path and os.path.exists(path):
                 try:
                     if self.spec_mode == 'grib':
@@ -331,15 +342,15 @@ class WaveSequenceDataset(Dataset):
                             frame_val = 10 ** ds_crop['d2fd'].values
                 except:
                     pass
-            
+
             if frame_val is None:
                 raise RuntimeError(f"Missing spectrum data for {ts}")
             spec_frames.append(frame_val)
-            
+
         spec_seq = np.stack(spec_frames, axis=0) # [T, Lat, Lon, D, F]
         # Transpose: [T, Lat, Lon, D, F] -> [T, Lon, Lat, D, F]
         spec_seq = spec_seq.transpose(0,4,3,1,2)
-        
+
         spec_input = spec_seq[0]    # [Lon, Lat, D, F]
         spec_label = spec_seq[1:]   # [Lead, Lon, Lat, D, F]
 
@@ -348,11 +359,11 @@ class WaveSequenceDataset(Dataset):
         # =======================================================
         start_time = self.time_index[global_idx]
         end_time = self.time_index[global_idx + self.lead_time - 1]
-        
+
         # A. 读取 Wave (0.5deg) -> Bathy
         # 对应 process_source_data: wmb = wave_ds.variables['wmb'][:]
         time_var = 'time' if 'time' in self.ds_wave.coords else 'valid_time'
-        
+
         # A. 读取 Wave (0.5deg) -> Bathy
         # 使用动态的 time_var (也就是 'time')
         wave_subset = self.ds_wave['wmb'].sel(
@@ -360,12 +371,12 @@ class WaveSequenceDataset(Dataset):
             longitude=self.w_lon_slice,
             latitude=self.w_lat_slice
         )
-        bathy_raw = wave_subset.values 
-        
+        bathy_raw = wave_subset.values
+
         # B. 读取 Wind (0.25deg)
         # 风场文件大概率也是 'time'，这里同样使用 time_var
         wind_subset_u = self.ds_wind['u10'].sel(
-            **{time_var: slice(start_time, end_time)}, 
+            **{time_var: slice(start_time, end_time)},
             longitude=self.u_lon_slice,
             latitude=self.u_lat_slice
         )
@@ -376,9 +387,9 @@ class WaveSequenceDataset(Dataset):
         )
         u_raw = wind_subset_u.values # [Time, Lat, Lon] (0.25deg)
         v_raw = wind_subset_v.values
-        
+
         # === 复刻 process_source_data.py 的核心逻辑 ===
-        
+
         # 1. 下采样 (Downsample)
         # "self.u_wind = self.u_wind[:, 0::2, 0::2]"
         # 注意：这里我们是在切片后的数据上操作。
@@ -387,20 +398,20 @@ class WaveSequenceDataset(Dataset):
         # 维度通常是 [Time, Lat, Lon]
         u_down = u_raw[:, ::2, ::2]
         v_down = v_raw[:, ::2, ::2]
-        
+
         # 2. 检查维度一致性 (由于切片边界可能导致 shape 差 1)
         # 强行对齐到 bathy 的形状
         t_dim, lat_dim, lon_dim = bathy_raw.shape
         u_down = u_down[:, :lat_dim, :lon_dim]
         v_down = v_down[:, :lat_dim, :lon_dim]
-        
+
         # 3. 转置 (Transpose)
         # process_source_data: .transpose(0, 2, 1) -> (Time, Lon, Lat)
         # 目前是 (Time, Lat, Lon)，所以执行转置
         bathy_trans = bathy_raw.transpose(0, 2, 1) # [Time, Lon, Lat]
         u_trans = u_down.transpose(0, 2, 1)
         v_trans = v_down.transpose(0, 2, 1)
-        
+
         # 4. 生成 Mask & 填充 NaN
         # "mask_wmb = np.isnan(self.bathymetry)"
         # "mask_wind = np.isnan(self.u_wind)"
@@ -408,21 +419,21 @@ class WaveSequenceDataset(Dataset):
         mask_wmb = np.isnan(bathy_trans)
         mask_wind = np.isnan(u_trans)
         mask_invalid = (mask_wmb | mask_wind) # 1 = Invalid/Land
-        
+
         # "self.bathymetry[self.mask] = 0"
         bathy_final = bathy_trans.copy()
         u_final = u_trans.copy()
         v_final = v_trans.copy()
-        
+
         bathy_final[mask_invalid] = 0
         u_final[mask_invalid] = 0
         v_final[mask_invalid] = 0
-        
+
         # 准备输出 Mask (Model 需要 1=Ocean, 0=Land)
         # mask_invalid: 1=Land
         mask_out = (~mask_invalid).astype(bool) # 1=Ocean
         mask_out_static = mask_out[0] # [Lon, Lat]
-        
+
         # =======================================================
         # Part 3: 空间对齐检查 (Resize if necessary)
         # =======================================================
@@ -432,15 +443,15 @@ class WaveSequenceDataset(Dataset):
             # 执行最近邻插值
             import scipy.ndimage
             target_shape = spec_input.shape[0:2] # (Lon, Lat)
-            
+
             def resize_t(arr):
                 zoom = (1, target_shape[0]/arr.shape[1], target_shape[1]/arr.shape[2])
                 return scipy.ndimage.zoom(arr, zoom, order=0)
-            
+
             bathy_final = resize_t(bathy_final)
             u_final = resize_t(u_final)
             v_final = resize_t(v_final)
-            
+
             # Mask Resize
             zoom_mask = (target_shape[0]/mask_out_static.shape[0], target_shape[1]/mask_out_static.shape[1])
             mask_out_static = scipy.ndimage.zoom(mask_out_static.astype(float), zoom_mask, order=0).astype(bool)
@@ -452,21 +463,21 @@ class WaveSequenceDataset(Dataset):
             u_final = self._normalize_var(u_final, 'u_wind')
             v_final = self._normalize_var(v_final, 'v_wind')
             # bathy 通常保持物理量
-            
+
         forcings = np.stack([bathy_final, u_final, v_final], axis=-1) # [T, Lon, Lat, 3]
-        
+
         # Expand dims
         spec_input = np.expand_dims(spec_input, axis=0) # [1, Lon, Lat, D, F]
         mask_final = np.expand_dims(mask_out_static, axis=0)
         mask_final = np.expand_dims(mask_final, axis=-1) # [1, Lon, Lat, 1]
-        
+
         # Sparse Mask
         if self.sparse_mask_ds:
             # 需要对齐读取 sparse mask，这里简略
-            s_mask = mask_final.copy() 
+            s_mask = mask_final.copy()
         else:
             s_mask = mask_final.copy()
-            
+
         # =======================================================
         # Part 5: 获取时间戳 (Time Info) - 新增部分
         # =======================================================
@@ -476,15 +487,41 @@ class WaveSequenceDataset(Dataset):
         # 转为字符串格式
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
-        return (
+        swh_label = None
+        if self.ds_alt is not None:
+            lon_name = "longitude" if "longitude" in self.ds_alt.coords else "lon"
+            lat_name = "latitude" if "latitude" in self.ds_alt.coords else "lat"
+            time_name = "time" if "time" in self.ds_alt.coords else "valid_time"
+            lat_coord = self.ds_alt[lat_name]
+            lat_slice = slice(self.u_lat_slice.stop, self.u_lat_slice.start) if lat_coord.values[-1] > lat_coord.values[0] else self.u_lat_slice
+            swh_label = (
+                self.ds_alt["swh"]
+                .sel(**{time_name: slice(start_time, end_time), lon_name: self.u_lon_slice, lat_name: lat_slice})
+                .values
+            )
+            swh_label = swh_label.transpose(0, 2, 1)  # [Time, Lon, Lat]
+            if swh_label.shape[1:] != spec_input.shape[1:3]:
+                import scipy.ndimage
+                target_shape = spec_input.shape[1:3]
+                zoom = (1, target_shape[0] / swh_label.shape[1], target_shape[1] / swh_label.shape[2])
+                swh_label = scipy.ndimage.zoom(swh_label, zoom, order=0)
+
+        result = (
             torch.from_numpy(spec_input).float(),
             torch.from_numpy(forcings).float(),
             torch.from_numpy(bathy_final).float(),
             torch.from_numpy(spec_label).float(),
+        )
+        if swh_label is not None:
+            result += (torch.from_numpy(swh_label).float(),)
+        result += (
             torch.from_numpy(mask_final).bool(),
             torch.from_numpy(s_mask).bool(),
-            time_strs
+            time_strs,
         )
+        return result
+
+
 
     def __len__(self):
         return len(self.indices)
@@ -502,6 +539,9 @@ class WaveInferDataset(Dataset):
         rescale_forcings=False,
         norm_stats_path=None,
         sparse_mask_path=None,
+        lon=None,
+        lat=None,
+        altimetry_nc_path=None,
     ):
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
@@ -510,6 +550,12 @@ class WaveInferDataset(Dataset):
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
         self.sparse_mask_path = sparse_mask_path
+        self.altimetry_nc_path = altimetry_nc_path
+
+        self._spatial_subset = lon is not None and lat is not None
+        if self._spatial_subset:
+            self.lon = slice(lon[0], lon[1])
+            self.lat = slice(lat[0], lat[1])
 
         # Lazy load ERA5 sources
         self.ds_wave = xr.open_dataset(wave_nc_path)
@@ -531,6 +577,10 @@ class WaveInferDataset(Dataset):
         self.sparse_mask_ds = None
         if self.sparse_mask_path:
             self.sparse_mask_ds = xr.open_dataset(self.sparse_mask_path)
+
+        self.ds_alt = None
+        if self.altimetry_nc_path:
+            self.ds_alt = xr.open_dataset(self.altimetry_nc_path)
 
     def _detect_and_build_spec_map(self):
         root = self.spectrum_root_dir
@@ -593,7 +643,11 @@ class WaveInferDataset(Dataset):
         raw_lat = self.ds_wave['latitude'].values
         raw_lon = self.ds_wave['longitude'].values
 
-        # Probe one sample to get spectrum lon/lat
+        if self._spatial_subset:
+            self._align_spatial_grids_with_subset(raw_lat, raw_lon)
+            return
+
+        # Probe one sample to get spectrum lon/lat (full overlap, no user bbox)
         if self.spec_mode == 'grib':
             sample_file = None
             for key in sorted(self.grib_dir_map.keys()):
@@ -634,28 +688,9 @@ class WaveInferDataset(Dataset):
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
-        # Expose for ds_info
         self.spec_lon = s_lon
         self.spec_lat = s_lat
 
-        # Longitude convention reconciliation (0–360 vs -180–180)
-        spec_lon_vals = s_lon
-        forc_lon_vals = raw_lon
-        target_is_360 = np.nanmax(spec_lon_vals) > 180.0
-        forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
-        # Following Operator is masked as we found that the order of lon are the same actually.
-        # if forc_is_360 != target_is_360:
-        #     def convert_and_sort(ds):
-        #         if target_is_360:
-        #             new_lon = np.mod(ds['longitude'], 360.0)
-        #         else:
-        #             new_lon = ((ds['longitude'] + 180.0) % 360.0) - 180.0
-        #         return ds.assign_coords(longitude=new_lon).sortby('longitude')
-        #     self.ds_wave = convert_and_sort(self.ds_wave)
-        #     self.ds_wind = convert_and_sort(self.ds_wind)
-        #     raw_lon = self.ds_wave['longitude'].values
-
-        # Intersections
         lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
         lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
         lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
@@ -663,7 +698,98 @@ class WaveInferDataset(Dataset):
         if not (lon_min < lon_max and lat_min < lat_max):
             raise ValueError("Spatial grids do not overlap!")
 
-        # Slices
+        self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
+        self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
+        self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
+        self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
+        self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
+        self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+
+    def _align_spatial_grids_with_subset(self, raw_lat, raw_lon):
+        """Match WaveSequenceDataset: user lon/lat slices + ERA5/spectrum overlap + aligned spec_lon/spec_lat."""
+        if self.spec_mode == 'grib':
+            sample_file = None
+            for key in sorted(self.grib_dir_map.keys()):
+                files = [f for f in os.listdir(self.grib_dir_map[key]) if f.endswith('.grib')]
+                if files:
+                    sample_file = os.path.join(self.grib_dir_map[key], files[0])
+                    break
+            if not sample_file:
+                raise FileNotFoundError("No GRIB files found.")
+            with xr.open_dataset(sample_file, engine='cfgrib', backend_kwargs={'filter_by_keys': {'stepType': 'instant'}}) as ds_spec:
+                if 'longitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'longitude': 'lon'})
+                if 'latitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'latitude': 'lat'})
+                ds_spec = ds_spec.sel(lon=self.lon, lat=self.lat)
+                s_lon = ds_spec['lon'].values
+                s_lat = ds_spec['lat'].values
+                self.target_spec_shape = (len(s_lon), len(s_lat))
+        else:
+            sample_file = None
+            for ydir in sorted(self.nc_year_dirs):
+                day_dirs = [d for d in os.listdir(ydir) if os.path.isdir(os.path.join(ydir, d))]
+                day_dirs.sort()
+                for d in day_dirs:
+                    files = [f for f in os.listdir(os.path.join(ydir, d)) if f.endswith('.nc')]
+                    files.sort()
+                    if files:
+                        sample_file = os.path.join(ydir, d, files[0])
+                        break
+                if sample_file:
+                    break
+            if not sample_file:
+                raise FileNotFoundError("No NC spectrum files found.")
+            with xr.open_dataset(sample_file) as ds_spec:
+                if 'longitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'longitude': 'lon'})
+                if 'latitude' in ds_spec.coords:
+                    ds_spec = ds_spec.rename({'latitude': 'lat'})
+                s_lon = ds_spec['lon'].values
+                s_lat = ds_spec['lat'].values
+                self.target_spec_shape = (len(s_lon), len(s_lat))
+
+        self.spec_lon_full = s_lon
+        self.spec_lat_full = s_lat
+
+        spec_lon_vals = s_lon
+        forc_lon_vals = raw_lon
+        target_is_360 = np.nanmax(spec_lon_vals) > 180.0
+        forc_is_360 = np.nanmax(forc_lon_vals) > 180.0
+
+        if forc_is_360 != target_is_360:
+
+            def convert_and_sort(ds):
+                lon_key = 'lon' if 'lon' in ds.coords else 'longitude' if 'longitude' in ds.coords else None
+                if lon_key is None:
+                    raise KeyError("Dataset missing longitude coordinate")
+                if target_is_360:
+                    new_lon = np.mod(ds[lon_key], 360.0)
+                else:
+                    new_lon = ((ds[lon_key] + 180.0) % 360.0) - 180.0
+                return ds.assign_coords({lon_key: new_lon}).sortby(lon_key)
+
+            self.ds_wave = convert_and_sort(self.ds_wave)
+            self.ds_wind = convert_and_sort(self.ds_wind)
+            lon_key_wave = 'lon' if 'lon' in self.ds_wave.coords else 'longitude'
+            raw_lon = self.ds_wave[lon_key_wave].values
+
+        lon_min = max(np.nanmin(raw_lon), np.nanmin(s_lon))
+        lon_max = min(np.nanmax(raw_lon), np.nanmax(s_lon))
+        lat_min = max(np.nanmin(raw_lat), np.nanmin(s_lat))
+        lat_max = min(np.nanmax(raw_lat), np.nanmax(s_lat))
+        if not (lon_min < lon_max and lat_min < lat_max):
+            raise ValueError("Spatial grids do not overlap!")
+
+        self.spec_lon_aligned = self.spec_lon_full[(self.spec_lon_full >= lon_min) & (self.spec_lon_full <= lon_max)]
+        self.spec_lat_aligned = self.spec_lat_full[(self.spec_lat_full >= lat_min) & (self.spec_lat_full <= lat_max)]
+        if self.spec_lon_aligned.size == 0:
+            self.spec_lon_aligned = self.spec_lon_full
+        if self.spec_lat_aligned.size == 0:
+            self.spec_lat_aligned = self.spec_lat_full
+        self.spec_lon = self.spec_lon_aligned
+        self.spec_lat = self.spec_lat_aligned
+
         self.s_lon_slice = self._make_slice(s_lon, lon_min, lon_max)
         self.s_lat_slice = self._make_slice(s_lat, lat_min, lat_max)
         self.w_lon_slice = self._make_slice(raw_lon, lon_min, lon_max)
@@ -828,15 +954,48 @@ class WaveInferDataset(Dataset):
         ts_slice = self.time_index[global_idx + 1 : global_idx + self.lead_time + 1]
         time_strs = [t.strftime('%Y-%m-%d %H:%M:%S') for t in ts_slice]
 
-        return (
+        swh_alt = None
+        if self.ds_alt is not None:
+            lat_coord = self.ds_alt["latitude"] if "latitude" in self.ds_alt.coords else self.ds_alt["lat"]
+            if lat_coord.values[-1] > lat_coord.values[0]:
+                lat_slice = slice(self.u_lat_slice.stop, self.u_lat_slice.start)
+            else:
+                lat_slice = self.u_lat_slice
+            lon_nm = "longitude" if "longitude" in self.ds_alt.coords else "lon"
+            lat_nm = "latitude" if "latitude" in self.ds_alt.coords else "lat"
+            tv = "time" if "time" in self.ds_alt.coords else "valid_time"
+            swh_alt = (
+                self.ds_alt["swh"]
+                .sel(
+                    **{
+                        tv: slice(start_time, end_time),
+                        lon_nm: self.u_lon_slice,
+                        lat_nm: lat_slice,
+                    }
+                )
+                .values
+            )
+            swh_alt = swh_alt.transpose(0, 2, 1)
+            if swh_alt.shape[1:] != spec_input.shape[1:3]:
+                import scipy.ndimage
+                target_shape = spec_input.shape[1:3]
+                zoom = (1, target_shape[0] / swh_alt.shape[1], target_shape[1] / swh_alt.shape[2])
+                swh_alt = scipy.ndimage.zoom(swh_alt, zoom, order=0)
+
+        core = (
             torch.from_numpy(np.nan_to_num(spec_input)).float(),
             torch.from_numpy(forcings[0:self.lead_time]).float(),
             torch.from_numpy(bathy_final).float(),
             torch.from_numpy(np.nan_to_num(spec_label)).float(),
+        )
+        if swh_alt is not None:
+            core += (torch.from_numpy(swh_alt).float(),)
+        core += (
             torch.from_numpy(mask_final).bool(),
             torch.from_numpy(s_mask).bool(),
             time_strs,
         )
+        return core
 
     def __len__(self):
         return len(self.indices)
