@@ -16,26 +16,25 @@
 # ============================================================================
 
 # ---- Defaults (adjust to your environment) ----
-SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2023"
+SPECTRUM_DIR="../data/RawSpectrum"
 # SPECTRUM_DIR="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_2023"
-WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
-WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
-START_DATE='2023-01-01 00:00:00'
-END_DATE='2023-01-31 23:00:00'
+WAVE_NC="../data/global/ERA5_2023_wave_global.nc"
+WIND_NC="../data/global/ERA5_2023_wind_global.nc"
+START_DATE='2023-07-01 00:00:00'
+END_DATE='2023-07-01 23:00:00'
 
-MODEL_PATH="../saved_models/case_c9_allRegions/best_model.pth"
-CONFIG_FILE="./model_configs/model_unetParam_c5_sampling.gin"
-RESULTS_DIR="../infer_results/model_unetParam_c5_e2e_global_periodic"
-#POSTFIX="_e2e_global"
+MODEL_PATH="./saved_models/with_pretrain_model_model_unetParam_c5/best_model.pth"
+CONFIG_FILE="./model_configs/model_unetParam_c5.gin"
+RESULTS_DIR="./saved_models/with_pretrain_model_model_unetParam_c5"
 
-DEVICE="cuda:4"
-COMPILE=true
+DEVICE="cuda:0"
+COMPILE=false
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_validate_norm_stats.json"
 INPUT_NORM_PATH=""
 
 # E2E specific
-CHECKPOINT_TIME="2023-01-31 00:00:00"          # comma-separated, e.g. "2023-01-31 00:00:00,2023-02-28 00:00:00"
+CHECKPOINT_TIME="2023-07-01 12:00:00"          # comma-separated, e.g. "2023-01-31 00:00:00,2023-02-28 00:00:00"
 #CHECKPOINT_INI_STATE="../infer_results/model_unetParam_c5_e2e/e2e_inference/checkpoint_spectra/DWS_20230131_00.nc"     # path to DWS_yyyymmdd_hh.nc to resume
 IWP_SAVE_INTERVAL=1        # save IWP every N steps (1 = every hour)
 SAVE_IWP_LABEL=true        # also save label IWP
@@ -44,7 +43,7 @@ OUTPUT_PARAMS=""            # e.g. "swh,mwd,mwp,stokes"
 # Threading pipeline
 NUM_WORKERS=4               # post-processing thread pool workers
 MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
-NO_PREFETCH=false           # disable data prefetch thread
+NO_PREFETCH=true           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
 EVAL=false                  # enable runtime timing/congestion monitor
 SAVE_AS="npy"               # IWP save format: 'nc' or 'npy' (npy = lock-free, faster)

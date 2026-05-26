@@ -634,6 +634,7 @@ def maybe_prepare_cache(args, train_loader, val_loader):
     if os.path.exists(train_meta) and os.path.exists(val_meta):
         train_ds = CachedBatchDataset(os.path.join(cache_root, "train"))
         val_ds = CachedBatchDataset(os.path.join(cache_root, "val"))
+        #train_ds.__getitem__(0)
         train_loader_cached = DataLoader(
             train_ds,
             batch_size=None,
@@ -750,6 +751,7 @@ def create_cached_infer_dataloader(
     args.altimetry_nc_path = altimetry_nc_path
     args.cache_root = None
     cache_root = _make_cache_dir(args)
+    print(f"Cached to {cache_root}")
     os.makedirs(cache_root, exist_ok=True)
     test_meta = os.path.join(cache_root,"test","meta.json")
     if not os.path.exists(test_meta): #LWF: 原来的逻辑很诡异。这样才是正确的逻辑，不存在则创建，然后用一致的返回
@@ -779,6 +781,7 @@ def create_cached_infer_dataloader(
         shuffle=False,
         num_workers=num_workers,
         pin_memory=True,
+        sampler = sample_indices
     )
     return test_loader_cached
 
@@ -794,11 +797,12 @@ if __name__ == "__main__":
     # # 假设脚本运行目录是 D:\GaryYang77\DataCollectionAndPreprocess\ 或类似
 
     # # GRIB 文件夹根目录
-    SPEC_DIR = "./data/RawSpectrum/Global"
+    SPEC_DIR = "../data/RawSpectrum/Global"
 
     # # 原始 ERA5 NC 文件路径
-    WAVE_NC_FILE = "./data/global/ERA5_2022_wave_global.nc"
-    WIND_NC_FILE = "./data/global/ERA5_2022_wind_global.nc"
+    WAVE_NC_FILE = "../data/global/ERA5_2022_wave_global.nc"
+    WIND_NC_FILE = "../data/global/ERA5_2022_wind_global.nc"
+    ALTI_NC_FILE = "../data/altimetry_no_al_merged_2022.nc"
     # # 统计文件 (如果 rescale_forcings=False, 这个文件可以不存在，传 None 即可)
     # # 建议先运行 cal_stats_raw.py 生成这个文件
     # # STATS_FILE = "./data/raw_stats.json"
@@ -944,7 +948,7 @@ if __name__ == "__main__":
             sparse_mask_path=None,
             lon=(110, 140),
             lat=(30,0),
-            altimetry_nc_path=r"./data/altimetry_no_al_merged_2022.nc",
+            altimetry_nc_path=ALTI_NC_FILE,
         )
         print("create_cached_infer_dataloader 返回 Loader 成功。")
     except Exception as e:

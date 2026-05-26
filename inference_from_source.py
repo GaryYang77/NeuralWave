@@ -108,6 +108,7 @@ def save_results_and_visualize(
     all_masks = []
     all_actual_times = []
     all_forcings = []
+    all_altimetry_swh = []
     all_stability = []  # [num_samples_in_all_batches, lead_time]，1=稳定，0=出现NaN
 
     for batch_params in params_list:
@@ -120,6 +121,8 @@ def save_results_and_visualize(
         all_masks.append(batch_params['mask'])
         all_actual_times.append(batch_params['actual_times'])
         all_forcings.append(batch_params['forcings'])
+        if 'altimetry_swh' in batch_params:
+            all_altimetry_swh.append(batch_params['altimetry_swh'])
         # 新增：收集稳定性矩阵
         if 'stability' in batch_params:
             all_stability.append(batch_params['stability'])
@@ -132,6 +135,10 @@ def save_results_and_visualize(
     all_masks = np.concatenate(all_masks, axis=0)
     all_actual_times = np.concatenate(all_actual_times, axis=0)
     all_forcings = np.concatenate(all_forcings, axis=0)  # 合并强迫场数据
+    if len(all_altimetry_swh) > 0:
+        all_altimetry_swh = np.concatenate(all_altimetry_swh, axis=0)
+    else:
+        all_altimetry_swh = None
     if len(all_stability) > 0:
         all_stability = np.concatenate(all_stability, axis=0).astype(np.uint8)
     else:
@@ -189,6 +196,23 @@ def save_results_and_visualize(
     except Exception:
         pass
     all_forcings_filtered = _filter_first_axis(all_forcings)
+    if all_altimetry_swh is not None:
+        all_altimetry_swh_filtered = _filter_first_axis(all_altimetry_swh)
+    else:
+        all_altimetry_swh_filtered = None
+
+    # 输出高度计 SWH 的整体 RMSE（与主指标日志风格一致）
+    if all_altimetry_swh_filtered is not None and 'swh' in all_pred_params_filtered:
+        pred_swh = all_pred_params_filtered['swh']
+        alt_swh = all_altimetry_swh_filtered
+        ocean_mask = np.broadcast_to(all_masks_filtered.squeeze(-1)[:, None, :, :], pred_swh.shape)
+        alt_valid_mask = np.isfinite(alt_swh) & (alt_swh != 0)
+        valid_mask = ocean_mask & alt_valid_mask
+        alt_rmse, _, alt_n = _rmse_masked(pred_swh, alt_swh, valid_mask)
+        if alt_n > 0:
+            logger.info(f"SWH(Altimetry) → RMSE={alt_rmse:.3f} m (N={alt_n})")
+        else:
+            logger.info("SWH(Altimetry) → RMSE=N/A (no valid altimetry points)")
 
     # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
     coords = {'sample': filtered_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
@@ -419,8 +443,10 @@ def load_model(model_path: Optional[str], config_file: str, ds_info: Dict, devic
     if model_path:
         logger.info(f"Loading model weights from {model_path}")
         state_dict = torch.load(model_path, map_location=device)
-        #prefix = "_orig_mod."
-        #state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
+        if not compile_model:
+            prefix = "_orig_mod."
+            state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
+        
         model.load_state_dict(state_dict)
 
     return model
@@ -626,7 +652,8 @@ def run_inference_with_loader(
         spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, swh_alt = _unpack_source_infer_batch(batch)
         spec_input[torch.isnan(spec_input)] = 0.0
         spec_label[torch.isnan(spec_label)] = 0.0
-
+        #print(batch_time_strs)
+        
         start_i = b_idx * batch_size
         batch_indices = sample_indices[start_i : start_i + spec_input.shape[0]]
 
@@ -850,7 +877,7 @@ if __name__ == '__main__':
                         help='Parameterization input normalization stats JSON')
     parser.add_argument('--num-workers', type=int, default=8,
                         help='DataLoader workers (same default as training)')
-    parser.add_argument('--cached-loader', action='store_true',
+    parser.add_argument('--cached-loader', default=True,
                         help='Use the cached source inference loader for repeated source inference runs')
 
     # indices
