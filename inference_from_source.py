@@ -204,7 +204,8 @@ def save_results_and_visualize(
     # 输出高度计 SWH 的整体 RMSE（与主指标日志风格一致）
     if all_altimetry_swh_filtered is not None and 'swh' in all_pred_params_filtered:
         pred_swh = all_pred_params_filtered['swh']
-        alt_swh = all_altimetry_swh_filtered
+        alt_swh = all_altimetry_swh_filtered[:,:,:,::-1] #最后一个维度要翻转， LWF
+        all_label_params_filtered['swh_alt'] = alt_swh #补充了高度计swh，这样就可以直接在
         ocean_mask = np.broadcast_to(all_masks_filtered.squeeze(-1)[:, None, :, :], pred_swh.shape)
         alt_valid_mask = np.isfinite(alt_swh) & (alt_swh != 0)
         valid_mask = ocean_mask & alt_valid_mask
@@ -217,13 +218,13 @@ def save_results_and_visualize(
     # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
     coords = {'sample': filtered_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
     data_vars = {}
-    resolved_output = _resolve_output_params(output_params)
-    if resolved_output is None:
-        params_to_save = list(all_pred_params_filtered.keys())
-    else:
-        params_to_save = [p for p in resolved_output if p in all_pred_params_filtered]
+    # resolved_output = _resolve_output_params(output_params)
+    # if resolved_output is None:params_to_save
+    #     params_to_save = list(all_pred_params_filtered.keys())
+    # else:
+    #     params_to_save = [p for p in resolved_output if p in all_pred_params_filtered]
 
-    for param in params_to_save:
+    for param in output_params:
         if param in all_pred_params_filtered:
             data_vars[f'{param}_pred'] = (('sample', 'time_step', 'lon', 'lat'), all_pred_params_filtered[param])
         if param in all_label_params_filtered:

@@ -206,39 +206,39 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         train_swh_loss_sum += swh_loss.item()
                         train_swh_batches += 1
                 
-                import matplotlib.pyplot as plt
+                # import matplotlib.pyplot as plt
                 
-                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
-                swh_spec_label = _spectra_to_swh(spec_label, model)
-                z1 = swh_spec_label[0, 2].detach().cpu().numpy().T[::-1]
-                im1 = ax1.pcolor(z1, vmin=0, vmax=8, cmap="viridis")
-                loss_swh = loss_func(torch.masked_select(swh_spec_label, swh_mask), 
-                                     torch.masked_select(swh_label, swh_mask)).mean()
-                ax1.set_title(f"Label, loss_swh={loss_swh.item():.4f}")
-                fig.colorbar(im1, ax=ax1)
-                swh_pred = _spectra_to_swh(spec_output_rollout, model)
-                z2 = swh_pred[0, 2].detach().cpu().numpy().T[::-1]    #by LWF ,容易错！         
-                im2 = ax2.pcolor(z2, vmin=0, vmax=8, cmap="viridis")
-                m = torch.isfinite(swh_label[0, 2]).detach().cpu().numpy()
-                xi, yi = np.where(m)
-                ax2.scatter(xi, m.shape[1]-yi, c=swh_label[0,2, xi, yi].detach().cpu().numpy(), vmin=0, vmax=8, cmap="viridis", s=50,edgecolors='white')
-                fig.colorbar(im2, ax=ax2) #by LWF ,容易错！
+                # fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
+                # swh_spec_label = _spectra_to_swh(spec_label, model)
+                # z1 = swh_spec_label[0, 2].detach().cpu().numpy().T[::-1]
+                # im1 = ax1.pcolor(z1, vmin=0, vmax=8, cmap="viridis")
+                # loss_swh = loss_func(torch.masked_select(swh_spec_label, swh_mask), 
+                #                      torch.masked_select(swh_label, swh_mask)).mean()
+                # ax1.set_title(f"Label, loss_swh={loss_swh.item():.4f}")
+                # fig.colorbar(im1, ax=ax1)
+                # swh_pred = _spectra_to_swh(spec_output_rollout, model)
+                # z2 = swh_pred[0, 2].detach().cpu().numpy().T[::-1]    #by LWF ,容易错！         
+                # im2 = ax2.pcolor(z2, vmin=0, vmax=8, cmap="viridis")
+                # m = torch.isfinite(swh_label[0, 2]).detach().cpu().numpy()
+                # xi, yi = np.where(m)
+                # ax2.scatter(xi, m.shape[1]-yi, c=swh_label[0,2, xi, yi].detach().cpu().numpy(), vmin=0, vmax=8, cmap="viridis", s=50,edgecolors='white')
+                # fig.colorbar(im2, ax=ax2) #by LWF ,容易错！
                 
-                v = np.where(np.isfinite(swh_label.detach().cpu().numpy()))
-                ax2.set_title(f"NSWM, swh_loss={swh_loss.item():.4f}, valid_pts={len(v[1])}")
+                # v = np.where(np.isfinite(swh_label.detach().cpu().numpy()))
+                # ax2.set_title(f"NSWM, swh_loss={swh_loss.item():.4f}, valid_pts={len(v[1])}")
                 
-                iax = ax1.inset_axes([0.08, 0.68, 0.3, 0.3])
-                iax.scatter(torch.masked_select(swh_label, swh_mask).detach().cpu().numpy(), 
-                            torch.masked_select(swh_spec_label , swh_mask).detach().cpu().numpy(), s=1, alpha=0.5)
+                # iax = ax1.inset_axes([0.08, 0.68, 0.3, 0.3])
+                # iax.scatter(torch.masked_select(swh_label, swh_mask).detach().cpu().numpy(), 
+                #             torch.masked_select(swh_spec_label , swh_mask).detach().cpu().numpy(), s=1, alpha=0.5)
                 
-                iax = ax2.inset_axes([0.08, 0.68, 0.3, 0.3])
-                iax.scatter(torch.masked_select(swh_label, swh_mask).detach().cpu().numpy(), 
-                            torch.masked_select(swh_pred, swh_mask).detach().cpu().numpy(), s=1, alpha=0.5)
+                # iax = ax2.inset_axes([0.08, 0.68, 0.3, 0.3])
+                # iax.scatter(torch.masked_select(swh_label, swh_mask).detach().cpu().numpy(), 
+                #             torch.masked_select(swh_pred, swh_mask).detach().cpu().numpy(), s=1, alpha=0.5)
                 
-                #fig.suptitle(time_strs[2])
+                # #fig.suptitle(time_strs[2])
                 
-                plt.tight_layout()
-                plt.show()
+                # plt.tight_layout()
+                # plt.show()
                 # os.makedirs("figures", exist_ok=True)
                 # fig_path = os.path.join("figures", f"train_vis_{time_strs[2][0].replace(':','-').replace(' ','_')}.png")
                 # plt.savefig(fig_path, dpi=150)
@@ -503,8 +503,9 @@ if __name__ == '__main__':
 
     if args.checkpoint is not None:
         state_dict = torch.load(args.checkpoint, map_location=device)
-        prefix = "_orig_mod." #去除前缀
-        state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
+        if not args.compile:
+            prefix = "_orig_mod." #去除前缀
+            state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
         model.load_state_dict(state_dict)
         logger.info(f"Loaded checkpoint from {args.checkpoint} to continue training.")
     logger.info("Wave environment parameters set successfully")

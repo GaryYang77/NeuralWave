@@ -45,9 +45,9 @@ CACHED_LOADER=true
 
 # ---- Optional sample controls ----
 SAMPLE_INDICES="0:95:6"
-VIZ_SAMPLES="0,6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96"
+VIZ_SAMPLES="0,23,47,71,95"
 SAVE_SPECTRA_SAMPLES=""
-OUTPUT_PARAMS=""
+OUTPUT_PARAMS="swh,mwd,mwp,swh_alt" #swh,mwd,mwp,stokes,swh_alt, 不提供则解析预测的积分量，因此无高度计swh
 
 print_help() {
     echo "Neural Wave Test/Inference (inference_from_source.py) — run_test.sh"
@@ -169,6 +169,13 @@ if [[ -n "$OUTPUT_PARAMS" ]]; then
     CMD+=(--output-params "$OUTPUT_PARAMS")
 fi
 
+REPO_ROOT_WIN="$REPO_ROOT"
+if [[ "$REPO_ROOT" =~ ^/mnt/([a-zA-Z])/(.*)$ ]]; then
+    REPO_ROOT_WIN="${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}"
+fi
+PY_FILE_WIN="$REPO_ROOT_WIN/inference_from_source.py"
+MAGIC_ARGS="$(printf '%q ' "${CMD[@]:2}")"
+
 echo "=========================================="
 echo "inference_from_source (run_test.sh)"
 echo "=========================================="
@@ -194,8 +201,11 @@ echo "Viz samples: ${VIZ_SAMPLES:-<none>}"
 echo "Save spectra samples: ${SAVE_SPECTRA_SAMPLES:-<none>}"
 echo "Output params: ${OUTPUT_PARAMS:-<none>}"
 echo "=========================================="
-printf 'Command: %q ' "${CMD[@]}"
-echo ""
+echo "Spyder Magic:"
+echo "%runfile $PY_FILE_WIN --wdir $REPO_ROOT_WIN --args \"$MAGIC_ARGS\""
 echo "=========================================="
+#printf 'Command: %q ' "${CMD[@]}"
+#echo ""
+#echo "=========================================="
 
 exec "${CMD[@]}"

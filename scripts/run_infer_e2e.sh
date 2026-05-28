@@ -18,32 +18,33 @@
 # ---- Defaults (adjust to your environment) ----
 SPECTRUM_DIR="../data/RawSpectrum"
 # SPECTRUM_DIR="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_2023"
-WAVE_NC="../data/global/ERA5_2023_wave_global.nc"
-WIND_NC="../data/global/ERA5_2023_wind_global.nc"
-START_DATE='2023-07-01 00:00:00'
-END_DATE='2023-07-01 23:00:00'
+WAVE_NC="../data/global/ERA5_2022_wave_global.nc"
+WIND_NC="../data/global/ERA5_2022_wind_global.nc"
+START_DATE='2022-07-01 00:00:00'
+END_DATE='2022-07-01 23:00:00'
 
-MODEL_PATH="./saved_models/with_pretrain_model_model_unetParam_c5/best_model.pth"
+MODEL_PATH="./saved_models/pre_trained/pretrained_SCS_Yang_best_model.pth"
 CONFIG_FILE="./model_configs/model_unetParam_c5.gin"
-RESULTS_DIR="./saved_models/with_pretrain_model_model_unetParam_c5"
+RESULTS_DIR="./saved_models/pre_trained"
 
 DEVICE="cuda:0"
 COMPILE=false
 RESCALE_FORCINGS=false
-NORM_STATS_PATH="./data/data_validate_norm_stats.json"
+NORM_STATS_PATH=""
 INPUT_NORM_PATH=""
 
 # E2E specific
 CHECKPOINT_TIME="2023-07-01 12:00:00"          # comma-separated, e.g. "2023-01-31 00:00:00,2023-02-28 00:00:00"
+CHECKPOINT_INI_STATE=""
 #CHECKPOINT_INI_STATE="../infer_results/model_unetParam_c5_e2e/e2e_inference/checkpoint_spectra/DWS_20230131_00.nc"     # path to DWS_yyyymmdd_hh.nc to resume
 IWP_SAVE_INTERVAL=1        # save IWP every N steps (1 = every hour)
 SAVE_IWP_LABEL=true        # also save label IWP
 OUTPUT_PARAMS=""            # e.g. "swh,mwd,mwp,stokes"
 
 # Threading pipeline
-NUM_WORKERS=4               # post-processing thread pool workers
+NUM_WORKERS=16              # post-processing thread pool workers
 MAX_OUTSTANDING=8           # max queued post-processing tasks (backpressure)
-NO_PREFETCH=true           # disable data prefetch thread
+NO_PREFETCH=false           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
 EVAL=false                  # enable runtime timing/congestion monitor
 SAVE_AS="npy"               # IWP save format: 'nc' or 'npy' (npy = lock-free, faster)
@@ -131,7 +132,7 @@ if [[ -z "$RESULTS_DIR" ]]; then
 fi
 
 # ---- Build command ----
-CMD="python inference_E2E_thread.py"
+CMD="python inference_E2E.py"
 CMD="$CMD --spectrum-dir \"$SPECTRUM_DIR\""
 CMD="$CMD --wave-nc \"$WAVE_NC\""
 CMD="$CMD --wind-nc \"$WIND_NC\""
@@ -161,6 +162,14 @@ if [[ "$NO_PREFETCH" == true ]]; then CMD="$CMD --no-prefetch"; fi
 if [[ "$NO_ASYNC" == true ]]; then CMD="$CMD --no-async"; fi
 if [[ "$EVAL" == true ]]; then CMD="$CMD --eval"; fi
 if [[ -n "$SAVE_AS" ]]; then CMD="$CMD --save-as $SAVE_AS"; fi
+
+REPO_ROOT="$(pwd)"
+REPO_ROOT_WIN="$REPO_ROOT"
+if [[ "$REPO_ROOT" =~ ^/mnt/([a-zA-Z])/(.*)$ ]]; then
+  REPO_ROOT_WIN="${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}"
+fi
+PY_FILE_WIN="$REPO_ROOT_WIN/inference_E2E.py"
+MAGIC_ARGS="${CMD#python inference_E2E.py }"
 
 # ---- Print config ----
 echo "=========================================="
@@ -192,6 +201,9 @@ echo "No Prefetch:          $NO_PREFETCH"
 echo "No Async:             $NO_ASYNC"
 echo "Eval Monitor:         $EVAL"
 echo "Save As:              $SAVE_AS"
+echo "=========================================="
+echo "Spyder Magic:"
+echo "%runfile $PY_FILE_WIN --wdir $REPO_ROOT_WIN --args \"$MAGIC_ARGS\""
 echo "=========================================="
 echo "Command: $CMD"
 echo "=========================================="

@@ -134,6 +134,9 @@ def load_model(
     if model_path:
         logger.info(f"Loading model weights from {model_path}")
         state_dict = torch.load(model_path, map_location=device)
+        if not args.compile:
+            prefix = "_orig_mod." #去除前缀
+            state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
         model.load_state_dict(state_dict)
 
     return model

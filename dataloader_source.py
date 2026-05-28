@@ -732,6 +732,7 @@ def create_cached_infer_dataloader(
     """Create an inference DataLoader using WaveInferDataset with non-contiguous indices."""
     #此处照搬maybe_prepare_cache的逻辑，帮我修改这个loader
     #此处帮我将传入的参数重新打包为args,确保args包含所有_make_cache_dir的参数
+    #TODO: 修改为逐个idx进行cache
     import argparse
     args = argparse.Namespace(
         spectrum_dir=spectrum_dir,
@@ -754,7 +755,7 @@ def create_cached_infer_dataloader(
     print(f"Cached to {cache_root}")
     os.makedirs(cache_root, exist_ok=True)
     test_meta = os.path.join(cache_root,"test","meta.json")
-    if not os.path.exists(test_meta): #LWF: 原来的逻辑很诡异。这样才是正确的逻辑，不存在则创建，然后用一致的返回
+    if not os.path.exists(test_meta): #LWF: 逻辑：不存在则创建，然后用一致的返回
         print('Create from grib2 files, can take time!!!!')
         test_ds = WaveSequenceDataset(
             spectrum_root_dir=spectrum_dir,

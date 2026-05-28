@@ -18,7 +18,7 @@ WAVE_NC="../data/global/ERA5_2022_wave_global.nc"
 WIND_NC="../data/global/ERA5_2022_wind_global.nc"
 ALTIMETRY_NC="../data/altimetry_no_al_merged_2022.nc"
 START_DATE="2022-01-01 00:00:00"
-END_DATE="2022-01-30 23:00:00"
+END_DATE="2022-06-30 23:00:00"
 # Passed to train_from_source as: --lon 110.0 140.0  --lat 30.0 0.0
 # Cache dir segment (dataloader): lon(110.0, 140.0)_lat(30.0, 0.0)
 LON0=110.0
@@ -28,7 +28,7 @@ LAT1=0.0
 
 # ---- Model / output ----
 CONFIG_FILE="./model_configs/model_unetParam_c5.gin"
-SAVE_DIR="saved_models/with_pretrain_model_model_unetParam_c5"
+SAVE_DIR="saved_models/with_pretrain_model_model_unetParam_c5_FULL"
 CHECKPOINT="./saved_models/pre_trained/pretrained_SCS_Yang_best_model.pth"
 SWH_WEIGHT=0.01
 
@@ -195,6 +195,13 @@ if [[ "$COMPILE" == true ]]; then
     CMD+=(--compile)
 fi
 
+REPO_ROOT_WIN="$REPO_ROOT"
+if [[ "$REPO_ROOT" =~ ^/mnt/([a-zA-Z])/(.*)$ ]]; then
+    REPO_ROOT_WIN="${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}"
+fi
+PY_FILE_WIN="$REPO_ROOT_WIN/train_from_source.py"
+MAGIC_ARGS="$(printf '%q ' "${CMD[@]:2}")"
+
 echo "=========================================="
 echo "train_from_source (run_train_0520.sh)"
 echo "=========================================="
@@ -221,6 +228,9 @@ echo "Input norm: ${INPUT_NORM_PATH:-<none>}"
 echo "Cache root: $CACHE_ROOT"
 echo "Freeze: ${FREEZE_CLASSES:-<none>} attr=${FREEZE_ATTR:-<none>}"
 echo "Seed / Deterministic / Compile: $SEED / $DETERMINISTIC / $COMPILE"
+echo "=========================================="
+echo "Spyder Magic:"
+echo "%runfile $PY_FILE_WIN --wdir $REPO_ROOT_WIN --args \"$MAGIC_ARGS\""
 echo "=========================================="
 printf 'Command: %q ' "${CMD[@]}"
 echo ""
