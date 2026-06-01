@@ -251,6 +251,8 @@ def write_hour_nc(ds_hour, out_path, overwrite=False):
     for c in ds_hour.coords:
         if c in ("time", "reftime"):
             encoding[c] = {"zlib": False}
+    if "step" in ds_hour.variables:
+        ds_hour["step"].encoding.pop("dtype", None)
     ds_hour.to_netcdf(out_path, format="NETCDF4", encoding=encoding)
 
 
@@ -361,17 +363,17 @@ if __name__ == "__main__":
         )
     else:
         # 仅需设置输入/月度GRIB上级目录与输出/年度NC目录
-        SOURCE_ROOT = "../DataCollectionAndPreprocess/SouthIndianOceanSpec/wave_spectrum_grib_2022"  # 包含各月 wave_spectrum_YYYY_MM 的目录，或直接包含 .grib 的目录
+        SOURCE_ROOT = "../WaveDataProcess/data/Global/wave_spectrum_grib_2022"  # 包含各月 wave_spectrum_YYYY_MM 的目录，或直接包含 .grib 的目录
         YEAR = 2022                                      # 年份
         MONTH = 1                                        # 可选：月份（1-12）；设为 None 处理整年
-        TARGET_ROOT = "../DataCollectionAndPreprocess/SouthIndianOceanSpec_clipped/wave_spectrum_nc_2022"   # 直接指定年度 NC 输出目录
+        TARGET_ROOT = "../WaveDataProcess/data/Global/wave_spectrum_nc_2022"   # 直接指定年度 NC 输出目录
         OVERWRITE = True                                  # 是否覆盖已存在的 nc 文件
 
         # 可选裁剪范围（默认不裁剪）
         LON_MIN = None
         LON_MAX = None
-        LAT_MIN = -45.0
-        LAT_MAX = -30.0
+        LAT_MIN = None
+        LAT_MAX = None
 
         run_conversion(
             source_root=SOURCE_ROOT,

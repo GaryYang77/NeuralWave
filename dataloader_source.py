@@ -730,9 +730,6 @@ def create_cached_infer_dataloader(
     altimetry_nc_path=None,
 ):
     """Create an inference DataLoader using WaveInferDataset with non-contiguous indices."""
-    #此处照搬maybe_prepare_cache的逻辑，帮我修改这个loader
-    #此处帮我将传入的参数重新打包为args,确保args包含所有_make_cache_dir的参数
-    #TODO: 修改为逐个idx进行cache
     import argparse
     args = argparse.Namespace(
         spectrum_dir=spectrum_dir,
@@ -755,8 +752,8 @@ def create_cached_infer_dataloader(
     print(f"Cached to {cache_root}")
     os.makedirs(cache_root, exist_ok=True)
     test_meta = os.path.join(cache_root,"test","meta.json")
-    if not os.path.exists(test_meta): #LWF: 逻辑：不存在则创建，然后用一致的返回
-        print('Create from grib2 files, can take time!!!!')
+    if not os.path.exists(test_meta): # LWF: 逻辑：不存在则创建，然后用一致的返回
+        print('Create Cache files, can take time!!!!')
         test_ds = WaveSequenceDataset(
             spectrum_root_dir=spectrum_dir,
             wave_nc_path=wave_nc,
@@ -769,20 +766,19 @@ def create_cached_infer_dataloader(
         test_loader = DataLoader(test_ds, batch_size=None,
             shuffle=False, num_workers=num_workers,pin_memory=True)
 
-        test_batches = _write_cache_batchwise("test", test_loader, cache_root)
+        test_batches = _write_cache_batchwise("test", test_loader, cache_root)  # write Cache files
         write_cache_metadata(test_loader.dataset, os.path.join(cache_root, "test"), test_batches)
 
-    test_ds = CachedBatchDataset(os.path.join(cache_root, "test"))
-
+    test_ds_cache = CachedBatchDataset(os.path.join(cache_root, "test"))  # get cached dataset
     #out = test_ds.__getitem__(0)
 
     test_loader_cached = DataLoader(
-        test_ds,
+        test_ds_cache,
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
         pin_memory=True,
-        sampler = sample_indices
+        sampler = sample_indices # TODO: may get some issues.
     )
     return test_loader_cached
 

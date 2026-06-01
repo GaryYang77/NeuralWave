@@ -3,148 +3,205 @@
 # Neural Wave Inference From Source Script
 # Usage: bash scripts/run_infer_from_source.sh [options]
 
-# Defaults (adjust to your environment)
-SPECTRUM_DIR="../WaveDataProcess/data/Global_clipped2/wave_spectrum_nc_2022"
-WAVE_NC="../WaveDataProcess/data/ERA5_2023_wave_global.nc"
-WIND_NC="../WaveDataProcess/data/ERA5_2023_wind_global.nc"
-START_DATE='2023-01-01 00:00:00'
-END_DATE='2023-12-31 23:00:00'
+# Spyder IPython 一行魔法命令（%runfile 只能运行 .py）:
+# %runfile D:/03-WorkingSync/NeuralWave_Lu/inference_from_source.py --wdir D:/03-WorkingSync/NeuralWave_Lu --args "--spectrum-dir ../data/RawSpectrum --wave-nc ../data/global/ERA5_2022_wave_global.nc --wind-nc ../data/global/ERA5_2022_wind_global.nc --altimetry-nc ../data/altimetry_no_al_merged_2022.nc --start-date '2022-02-03 00:00:00' --end-date '2022-02-07 23:00:00' --lon 110.0 140.0 --lat 30.0 0.0 --model-path ./saved_models/pre_trained/pretrained_SCS_Yang_best_model.pth --config-file ./model_configs/model_unetParam_c5.gin --results-dir ./saved_models/pre_trained --batch-size 1 --lead-time 24 --num-workers 16 --device cuda:0 --cached-loader --sample-indices '0:120:24' --viz-samples '0,12,24,36,48,60,72,84'
+set -e
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
 
-MODEL_PATH="../saved_models/case_c9_allRegions/best_model.pth"
-CONFIG_FILE="./model_configs/model_unetParam_c5_sampling.gin"
-RESULTS_DIR=""
-POSTFIX="_0203_global"
+# Defaults (adjust to your environment)
+SPECTRUM_DIR="../WaveDataProcess/data/Global/wave_spectrum_nc_2022"
+WAVE_NC="../WaveDataProcess/data/ERA5_2022_wave_global.nc"
+WIND_NC="../WaveDataProcess/data/ERA5_2022_wind_global.nc"
+ALTIMETRY_NC="../WaveDataProcess/data/altimetry_no_al_merged_2022.nc"
+START_DATE='2022-01-03 00:00:00'
+END_DATE='2022-01-04 23:00:00'
+LON0=110.0
+LON1=125.0
+LAT0=30.0
+LAT1=15.0
+
+CONFIG_FILE="./model_configs/model_mlp.gin"
+MODEL_PATH="./examples/outputs/demo_train/best_model.pth"
+RESULTS_DIR="./infer_results/outputs/demo_infer_from_source"
 
 BATCH_SIZE=1
-LEAD_TIME=240
-DEVICE="cuda:4"
-COMPILE=true
+LEAD_TIME=3
+NUM_WORKERS=1
+CACHED_LOADER=true
+DEVICE="cuda:0"
+COMPILE=false
 SAVE_SAMPLE_NC=true
 RESCALE_FORCINGS=false
 NORM_STATS_PATH="./data/data_validate_norm_stats.json"
 INPUT_NORM_PATH=""
 
-SAMPLE_INDICES="0:8496:120"
-VIZ_SAMPLES="0:355:75"
+SAMPLE_INDICES="0:24:3" # e.g. '0:100:2' or '0,5,10'
+VIZ_SAMPLES="0"
 SAVE_SPECTRA_SAMPLES=""
+OUTPUT_PARAMS="swh,mwd,mwp,swh_alt" # swh,mwd,mwp,stokes,swh_alt, if swh_alt is included, altimetry data will be used for evaluation and visualization
 
 # Parse CLI args
+print_help() {
+    echo "Neural Wave Test/Inference (inference_from_source.py) — run_test.sh"
+    echo "Usage: $0 [options]"
+    echo ""
+    echo "Options:"
+    echo "  --spectrum-dir PATH         Spectrum root dir (GRIB/NC)"
+    echo "  --wave-nc PATH              ERA5 wave NetCDF"
+    echo "  --wind-nc PATH              ERA5 wind NetCDF"
+    echo "  --altimetry-nc PATH         Altimetry NetCDF (empty string to skip)"
+    echo "  --start-date STRING         Start datetime"
+    echo "  --end-date STRING           End datetime"
+    echo "  --lon MIN MAX               Longitude floats"
+    echo "  --lat MAX MIN               Latitude floats, max first"
+    echo "  --model-path PATH           Trained model .pth"
+    echo "  --config-file PATH          Gin configuration file"
+    echo "  --results-dir PATH          Output directory"
+    echo "  --lead-time N               Lead time (default: 3)"
+    echo "  --batch-size N              Batch size (default: 1)"
+    echo "  --num-workers N             DataLoader workers (default: 8)"
+    echo "  --device DEVICE             Device (default: cuda:0)"
+    echo "  --compile                   Enable torch.compile"
+    echo "  --no-compile                Disable torch.compile"
+    echo "  --save-sample-nc            Save wave_parameters.nc"
+    echo "  --rescale-forcings          Enable forcing normalization mode"
+    echo "  --norm-stats-path PATH      Normalization stats JSON"
+    echo "  --input-norm-path PATH      Parameterization input norm JSON"
+    echo "  --cached-loader             Use cached loader"
+    echo "  --sample-indices STR        e.g. '0:100:2' or '0,5,10'"
+    echo "  --viz-samples STR           Samples for detailed visualization"
+    echo "  --save-spectra-samples STR  Samples to save full spectra"
+    echo "  --output-params STR         e.g. 'swh,mwd,mwp,stokes'"
+    echo "  -h, --help                  Show this help"
+}
+
 while [[ $# -gt 0 ]]; do
-  case $1 in
-    --spectrum-dir) SPECTRUM_DIR="$2"; shift 2 ;;
-    --wave-nc) WAVE_NC="$2"; shift 2 ;;
-    --wind-nc) WIND_NC="$2"; shift 2 ;;
-    --start-date) START_DATE="$2"; shift 2 ;;
-    --end-date) END_DATE="$2"; shift 2 ;;
-    --model-path) MODEL_PATH="$2"; shift 2 ;;
-    --config-file) CONFIG_FILE="$2"; shift 2 ;;
-    --results-dir) RESULTS_DIR="$2"; shift 2 ;;
-    --postfix) POSTFIX="$2"; shift 2 ;;
-    --batch-size) BATCH_SIZE="$2"; shift 2 ;;
-    --lead-time) LEAD_TIME="$2"; shift 2 ;;
-    --device) DEVICE="$2"; shift 2 ;;
-    --sample-indices) SAMPLE_INDICES="$2"; shift 2 ;;
-    --viz-samples) VIZ_SAMPLES="$2"; shift 2 ;;
-    --save-spectra-samples) SAVE_SPECTRA_SAMPLES="$2"; shift 2 ;;
-    --compile) COMPILE=true; shift ;;
-    --save-sample-nc) SAVE_SAMPLE_NC=true; shift ;;
-    --rescale-forcings) RESCALE_FORCINGS=true; shift ;;
-    --norm-stats-path) NORM_STATS_PATH="$2"; shift 2 ;;
-    --input-norm-path) INPUT_NORM_PATH="$2"; shift 2 ;;
-    -h|--help)
-      echo "Neural Wave Inference From Source"
-      echo "Usage: $0 [options]"
-      echo ""
-      echo "Required options:"
-      echo "  --spectrum-dir PATH       Directory of spectrum NetCDF files"
-      echo "  --wave-nc PATH            Path to ERA5 wave NetCDF"
-      echo "  --wind-nc PATH            Path to ERA5 wind NetCDF"
-      echo "  --start-date DATETIME     Start datetime (e.g., '2022-01-03 00:00:00')"
-      echo "  --end-date DATETIME       End datetime (e.g., '2022-01-07 23:00:00')"
-      echo "  --config-file PATH        Gin config file"
-      echo "  --results-dir PATH        Output directory"
-      echo ""
-      echo "Optional options:"
-      echo "  --model-path PATH         Trained model .pth"
-      echo "  --batch-size N            Default: 1"
-      echo "  --lead-time N             Default: 240"
-      echo "  --device DEVICE           cuda:0 | cpu"
-      echo "  --postfix NAME            results dir postfix (default: default)"
-      echo "  --sample-indices INDICES  'start:end:step' or 'i,j,k'"
-      echo "  --viz-samples INDICES     indices for viz"
-      echo "  --save-spectra-samples INDICES indices to save spectra"
-      echo "  --compile                 enable torch.compile"
-      echo "  --save-sample-nc          save integral params NetCDF"
-      echo "  --rescale-forcings        no denorm for forcings"
-      echo "  --norm-stats-path PATH    normalization stats JSON"
-      echo "  --input-norm-path PATH    input normalization stats JSON (mean/std)"
-      exit 0
-      ;;
-    *) echo "Unknown option: $1"; exit 1 ;;
-  esac
+    case $1 in
+        --spectrum-dir) SPECTRUM_DIR="$2"; shift 2 ;;
+        --wave-nc) WAVE_NC="$2"; shift 2 ;;
+        --wind-nc) WIND_NC="$2"; shift 2 ;;
+        --altimetry-nc) ALTIMETRY_NC="$2"; shift 2 ;;
+        --start-date) START_DATE="$2"; shift 2 ;;
+        --end-date) END_DATE="$2"; shift 2 ;;
+        --lon) LON0="$2"; LON1="$3"; shift 3 ;;
+        --lat) LAT0="$2"; LAT1="$3"; shift 3 ;;
+        --model-path) MODEL_PATH="$2"; shift 2 ;;
+        --config-file) CONFIG_FILE="$2"; shift 2 ;;
+        --results-dir) RESULTS_DIR="$2"; shift 2 ;;
+        --lead-time) LEAD_TIME="$2"; shift 2 ;;
+        --batch-size) BATCH_SIZE="$2"; shift 2 ;;
+        --num-workers) NUM_WORKERS="$2"; shift 2 ;;
+        --device) DEVICE="$2"; shift 2 ;;
+        --compile) COMPILE=true; shift ;;
+        --no-compile) COMPILE=false; shift ;;
+        --save-sample-nc) SAVE_SAMPLE_NC=true; shift ;;
+        --rescale-forcings) RESCALE_FORCINGS=true; shift ;;
+        --norm-stats-path) NORM_STATS_PATH="$2"; shift 2 ;;
+        --input-norm-path) INPUT_NORM_PATH="$2"; shift 2 ;;
+        --cached-loader) CACHED_LOADER=true; shift ;;
+        --sample-indices) SAMPLE_INDICES="$2"; shift 2 ;;
+        --viz-samples) VIZ_SAMPLES="$2"; shift 2 ;;
+        --save-spectra-samples) SAVE_SPECTRA_SAMPLES="$2"; shift 2 ;;
+        --output-params) OUTPUT_PARAMS="$2"; shift 2 ;;
+        -h|--help) print_help; exit 0 ;;
+        *)
+            echo "Unknown option: $1"
+            echo "Use --help for usage information"
+            exit 1
+            ;;
+    esac
 done
 
-# Required checks
-if [[ -z "$SPECTRUM_DIR" || -z "$WAVE_NC" || -z "$WIND_NC" || -z "$START_DATE" || -z "$END_DATE" || -z "$CONFIG_FILE" ]]; then
-  echo "Error: missing required arguments"; echo "Use --help"; exit 1
+CMD=(python inference_from_source.py
+    --spectrum-dir "$SPECTRUM_DIR"
+    --wave-nc "$WAVE_NC"
+    --wind-nc "$WIND_NC"
+    --start-date "$START_DATE"
+    --end-date "$END_DATE"
+    --lon "$LON0" "$LON1"
+    --lat "$LAT0" "$LAT1"
+    --model-path "$MODEL_PATH"
+    --config-file "$CONFIG_FILE"
+    --results-dir "$RESULTS_DIR"
+    --lead-time "$LEAD_TIME"
+    --batch-size "$BATCH_SIZE"
+    --num-workers "$NUM_WORKERS"
+    --device "$DEVICE"
+)
+
+if [[ -n "$ALTIMETRY_NC" ]]; then
+    CMD+=(--altimetry-nc "$ALTIMETRY_NC")
+fi
+if [[ "$COMPILE" == true ]]; then
+    CMD+=(--compile)
+fi
+if [[ "$SAVE_SAMPLE_NC" == true ]]; then
+    CMD+=(--save-sample-nc)
+fi
+if [[ "$RESCALE_FORCINGS" == true ]]; then
+    CMD+=(--rescale-forcings)
+fi
+if [[ -n "$NORM_STATS_PATH" ]]; then
+    CMD+=(--norm-stats-path "$NORM_STATS_PATH")
+fi
+if [[ -n "$INPUT_NORM_PATH" ]]; then
+    CMD+=(--input-norm-path "$INPUT_NORM_PATH")
+fi
+if [[ -n "$SAMPLE_INDICES" ]]; then
+    CMD+=(--sample-indices "$SAMPLE_INDICES")
+fi
+if [[ -n "$VIZ_SAMPLES" ]]; then
+    CMD+=(--viz-samples "$VIZ_SAMPLES")
+fi
+if [[ -n "$SAVE_SPECTRA_SAMPLES" ]]; then
+    CMD+=(--save-spectra-samples "$SAVE_SPECTRA_SAMPLES")
+fi
+if [[ -n "$OUTPUT_PARAMS" ]]; then
+    CMD+=(--output-params "$OUTPUT_PARAMS")
+fi
+if [[ "$CACHED_LOADER" == true ]]; then
+    CMD+=(--cached-loader)
 fi
 
-# Derive results dir if not provided
-if [[ -z "$RESULTS_DIR" ]]; then
-  CFG_BASE=$(basename "$CONFIG_FILE")
-  MODEL_CFG_NAME="${CFG_BASE%.*}"
-  RESULTS_DIR="infer_results/${MODEL_CFG_NAME}${POSTFIX}/inference_window"
+REPO_ROOT_WIN="$REPO_ROOT"
+if [[ "$REPO_ROOT" =~ ^/mnt/([a-zA-Z])/(.*)$ ]]; then
+    REPO_ROOT_WIN="${BASH_REMATCH[1]^}:/${BASH_REMATCH[2]}"
 fi
+PY_FILE_WIN="$REPO_ROOT_WIN/inference_from_source.py"
+MAGIC_ARGS="$(printf '%q ' "${CMD[@]:2}")"
 
-# Build command
-CMD="python inference_from_source.py"
-CMD="$CMD --spectrum-dir \"$SPECTRUM_DIR\""
-CMD="$CMD --wave-nc \"$WAVE_NC\""
-CMD="$CMD --wind-nc \"$WIND_NC\""
-CMD="$CMD --start-date \"$START_DATE\""
-CMD="$CMD --end-date \"$END_DATE\""
-CMD="$CMD --config-file \"$CONFIG_FILE\""
-CMD="$CMD --results-dir \"$RESULTS_DIR\""
-CMD="$CMD --batch-size $BATCH_SIZE"
-CMD="$CMD --lead-time $LEAD_TIME"
-CMD="$CMD --device $DEVICE"
-
-if [[ -n "$MODEL_PATH" ]]; then CMD="$CMD --model-path \"$MODEL_PATH\""; fi
-if [[ -n "$SAMPLE_INDICES" ]]; then CMD="$CMD --sample-indices \"$SAMPLE_INDICES\""; fi
-if [[ -n "$VIZ_SAMPLES" ]]; then CMD="$CMD --viz-samples \"$VIZ_SAMPLES\""; fi
-if [[ -n "$SAVE_SPECTRA_SAMPLES" ]]; then CMD="$CMD --save-spectra-samples \"$SAVE_SPECTRA_SAMPLES\""; fi
-if [[ "$COMPILE" == true ]]; then CMD="$CMD --compile"; fi
-if [[ "$SAVE_SAMPLE_NC" == true ]]; then CMD="$CMD --save-sample-nc"; fi
-if [[ "$RESCALE_FORCINGS" == true ]]; then CMD="$CMD --rescale-forcings"; fi
-CMD="$CMD --norm-stats-path \"$NORM_STATS_PATH\""
-if [[ -n "$INPUT_NORM_PATH" ]]; then CMD="$CMD --input-norm-path \"$INPUT_NORM_PATH\""; fi
-
-# Print config
 echo "=========================================="
-echo "Inference From Source Configuration"
+echo "inference_from_source (run_test.sh)"
 echo "=========================================="
+echo "Repo: $REPO_ROOT"
 echo "Spectrum Dir: $SPECTRUM_DIR"
 echo "Wave NC: $WAVE_NC"
 echo "Wind NC: $WIND_NC"
-echo "Start: $START_DATE"
-echo "End: $END_DATE"
+echo "Altimetry NC: ${ALTIMETRY_NC:-<none>}"
+echo "Start / End: $START_DATE → $END_DATE"
+echo "Lon / Lat: ($LON0, $LON1) / ($LAT0, $LAT1)"
 echo "Model Path: $MODEL_PATH"
-echo "Config File: $CONFIG_FILE"
+echo "Config: $CONFIG_FILE"
 echo "Results Dir: $RESULTS_DIR"
-echo "Batch Size: $BATCH_SIZE"
-echo "Lead Time: $LEAD_TIME"
-echo "Device: $DEVICE"
-echo "Sample Indices: $SAMPLE_INDICES"
-echo "Viz Samples: $VIZ_SAMPLES"
-echo "Save Spectra Samples: $SAVE_SPECTRA_SAMPLES"
+echo "Lead / Batch: $LEAD_TIME / $BATCH_SIZE"
+echo "Workers / Device: $NUM_WORKERS / $DEVICE"
 echo "Compile: $COMPILE"
 echo "Save Sample NC: $SAVE_SAMPLE_NC"
-echo "Rescale Forcings: $RESCALE_FORCINGS"
-echo "Norm Stats Path: $NORM_STATS_PATH"
-echo "Input Norm Path: $INPUT_NORM_PATH"
+echo "Rescale forcings: $RESCALE_FORCINGS"
+echo "Norm stats: ${NORM_STATS_PATH:-<none>}"
+echo "Cached loader: ${CACHED_LOADER:-<none>}"
+echo "Sample indices: ${SAMPLE_INDICES:-<none>}"
+echo "Viz samples: ${VIZ_SAMPLES:-<none>}"
+echo "Save spectra samples: ${SAVE_SPECTRA_SAMPLES:-<none>}"
+echo "Output params: ${OUTPUT_PARAMS:-<none>}"
 echo "=========================================="
-echo "Command: $CMD"
+echo "Spyder Magic:"
+echo "%runfile $PY_FILE_WIN --wdir $REPO_ROOT_WIN --args \"$MAGIC_ARGS\""
 echo "=========================================="
+#printf 'Command: %q ' "${CMD[@]}"
+#echo ""
+#echo "=========================================="
 
-# Execute
-eval $CMD
+exec "${CMD[@]}"

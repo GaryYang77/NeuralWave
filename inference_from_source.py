@@ -218,13 +218,16 @@ def save_results_and_visualize(
     # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
     coords = {'sample': filtered_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
     data_vars = {}
-    # resolved_output = _resolve_output_params(output_params)
-    # if resolved_output is None:params_to_save
-    #     params_to_save = list(all_pred_params_filtered.keys())
-    # else:
-    #     params_to_save = [p for p in resolved_output if p in all_pred_params_filtered]
+    resolved_output = _resolve_output_params(output_params)
+    if resolved_output is None:
+        params_to_save = list(all_pred_params_filtered.keys())
+    else:
+        params_to_save = [
+            p for p in resolved_output
+            if p in all_pred_params_filtered or p in all_label_params_filtered
+        ]
 
-    for param in output_params:
+    for param in params_to_save:
         if param in all_pred_params_filtered:
             data_vars[f'{param}_pred'] = (('sample', 'time_step', 'lon', 'lat'), all_pred_params_filtered[param])
         if param in all_label_params_filtered:
@@ -447,7 +450,7 @@ def load_model(model_path: Optional[str], config_file: str, ds_info: Dict, devic
         if not compile_model:
             prefix = "_orig_mod."
             state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
-        
+
         model.load_state_dict(state_dict)
 
     return model
@@ -604,6 +607,7 @@ def run_inference_with_loader(
 
     logger.info(f"Inference spatial subset: lon={lon}, lat={lat}; altimetry_nc={altimetry_nc}")
 
+    # create_infer_dataloader maybe deprecated in the future, but we keep it for now for backward compatibility.
     loader_factory = create_cached_infer_dataloader if use_cached_loader else create_infer_dataloader
     loader_kwargs = dict(
         spectrum_dir=spectrum_dir,
@@ -654,7 +658,7 @@ def run_inference_with_loader(
         spec_input[torch.isnan(spec_input)] = 0.0
         spec_label[torch.isnan(spec_label)] = 0.0
         #print(batch_time_strs)
-        
+
         start_i = b_idx * batch_size
         batch_indices = sample_indices[start_i : start_i + spec_input.shape[0]]
 
@@ -878,7 +882,7 @@ if __name__ == '__main__':
                         help='Parameterization input normalization stats JSON')
     parser.add_argument('--num-workers', type=int, default=8,
                         help='DataLoader workers (same default as training)')
-    parser.add_argument('--cached-loader', default=True,
+    parser.add_argument('--cached-loader', action='store_true',
                         help='Use the cached source inference loader for repeated source inference runs')
 
     # indices

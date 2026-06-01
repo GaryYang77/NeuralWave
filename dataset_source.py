@@ -862,8 +862,8 @@ class WaveInferDataset(Dataset):
                                 ds = ds.rename({'latitude': 'lat'})
                             ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
                             frame_val = 10 ** ds_crop['d2fd'].values
-                except:
-                    pass
+                except Exception as e:
+                    raise RuntimeError(f"Error reading spectrum data for {ts} from {path}: {e}")
             if frame_val is None:
                 raise RuntimeError(f"Missing spectrum data for {ts}")
             spec_frames.append(frame_val)
