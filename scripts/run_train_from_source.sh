@@ -7,6 +7,12 @@
 SPECTRUM_DIR="../WaveDataProcess/data/SouthChinaSea/wave_spectrum_nc_2022"
 WAVE_NC="../WaveDataProcess/data/ERA5_2022_wave_global.nc"
 WIND_NC="../WaveDataProcess/data/ERA5_2022_wind_global.nc"
+ALTIMETRY_NC=""
+LON_MIN=""
+LON_MAX=""
+LAT_MAX=""
+LAT_MIN=""
+SWH_WEIGHT=0.01
 START_DATE="2022-01-01 00:00:00"
 END_DATE="2022-12-31 23:00:00"
 CONFIG_FILE="./model_configs/model_unetParam_c5.gin"
@@ -51,6 +57,10 @@ print_help() {
     echo "  --spectrum-dir PATH        Spectrum root dir (GRIB/NC)"
     echo "  --wave-nc PATH             ERA5 wave NetCDF path"
     echo "  --wind-nc PATH             ERA5 wind NetCDF path"
+    echo "  --altimetry-nc PATH        Optional altimetry NetCDF with SWH observations"
+    echo "  --lon MIN MAX              Optional longitude subset"
+    echo "  --lat MAX MIN              Optional latitude subset"
+    echo "  --swh-weight FLOAT         Weight for optional altimetry SWH loss (default: 0.01)"
     echo "  --start-date STRING        Start datetime (e.g., '2022-01-01 00:00:00')"
     echo "  --end-date STRING          End datetime"
     echo "  --config-file PATH         Gin configuration file"
@@ -88,6 +98,14 @@ while [[ $# -gt 0 ]]; do
             WAVE_NC="$2"; shift 2 ;;
         --wind-nc)
             WIND_NC="$2"; shift 2 ;;
+        --altimetry-nc)
+            ALTIMETRY_NC="$2"; shift 2 ;;
+        --lon)
+            LON_MIN="$2"; LON_MAX="$3"; shift 3 ;;
+        --lat)
+            LAT_MAX="$2"; LAT_MIN="$3"; shift 3 ;;
+        --swh-weight)
+            SWH_WEIGHT="$2"; shift 2 ;;
         --start-date)
             START_DATE="$2"; shift 2 ;;
         --end-date)
@@ -163,8 +181,18 @@ CMD+=" --train-split-ratio $TRAIN_SPLIT_RATIO"
 CMD+=" --num-workers $NUM_WORKERS"
 CMD+=" --device $DEVICE"
 CMD+=" --norm-stats-path \"$NORM_STATS_PATH\""
+CMD+=" --swh-weight $SWH_WEIGHT"
 CMD+=" --seed $SEED"
 
+if [[ -n "$ALTIMETRY_NC" ]]; then
+    CMD+=" --altimetry-nc \"$ALTIMETRY_NC\""
+fi
+if [[ -n "$LON_MIN" && -n "$LON_MAX" ]]; then
+    CMD+=" --lon $LON_MIN $LON_MAX"
+fi
+if [[ -n "$LAT_MAX" && -n "$LAT_MIN" ]]; then
+    CMD+=" --lat $LAT_MAX $LAT_MIN"
+fi
 if [[ -n "$SAVE_DIR" ]]; then
     CMD+=" --save-dir \"$SAVE_DIR\""
 fi
@@ -206,6 +234,10 @@ echo "=========================================="
 echo "Spectrum Dir: $SPECTRUM_DIR"
 echo "Wave NC: $WAVE_NC"
 echo "Wind NC: $WIND_NC"
+echo "Altimetry NC: ${ALTIMETRY_NC:-<none>}"
+echo "Lon Subset: ${LON_MIN:-<none>} ${LON_MAX:-<none>}"
+echo "Lat Subset: ${LAT_MAX:-<none>} ${LAT_MIN:-<none>}"
+echo "SWH Weight: $SWH_WEIGHT"
 echo "Start Date: $START_DATE"
 echo "End Date: $END_DATE"
 echo "Config File: $CONFIG_FILE"
