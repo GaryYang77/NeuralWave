@@ -20,6 +20,7 @@ SAVE_DIR="./examples/outputs/demo_train"
 PYTHON_BIN="${PYTHON_BIN:-python}"
 DEVICE="cuda:0"
 LEAD_TIME=3
+SAMPLE_INTERVAL=3
 BATCH_SIZE=1
 EPOCHS=1
 LR=5e-4
@@ -32,6 +33,7 @@ while [[ $# -gt 0 ]]; do
   case $1 in
     --device) DEVICE="$2"; shift 2 ;;
     --save-dir) SAVE_DIR="$2"; shift 2 ;;
+    --sample-interval) SAMPLE_INTERVAL="$2"; shift 2 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
 done
@@ -39,6 +41,7 @@ done
 mkdir -p "$SAVE_DIR"
 
 echo "Running demo training..."
+echo "Sample interval: $SAMPLE_INTERVAL"
 "$PYTHON_BIN" train_from_source.py \
   --spectrum-dir "$SPECTRUM_DIR" \
   --wave-nc "$WAVE_NC" \
@@ -52,6 +55,7 @@ echo "Running demo training..."
   --save-dir "$SAVE_DIR" \
   --device "$DEVICE" \
   --lead-time "$LEAD_TIME" \
+  --sample-interval "$SAMPLE_INTERVAL" \
   --batch-size "$BATCH_SIZE" \
   --epochs "$EPOCHS" \
   --learning-rate "$LR" \

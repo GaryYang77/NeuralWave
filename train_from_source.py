@@ -326,6 +326,12 @@ def parse_args():
     parser.add_argument('--config-file', type=str, default="./model_configs/model_cnnfusion.gin", help='Path to gin configuration file')
     parser.add_argument('--save-dir', type=str, default=None, help='Directory to save model (auto-generated if not specified)')
     parser.add_argument('--lead-time', type=int, default=3, help='Lead time for prediction')
+    parser.add_argument(
+        '--sample-interval',
+        type=int,
+        default=1,
+        help='Interval in hours between sample start times; each rollout remains hourly-continuous',
+    )
     parser.add_argument('--batch-size', type=int, default=8, help='Batch size for training')
     parser.add_argument('--epochs', type=int, default=50, help='Number of training epochs')
     parser.add_argument('--learning-rate', type=float, default=5e-4, help='Learning rate for optimizer')
@@ -394,6 +400,7 @@ if __name__ == '__main__':
         start_date=args.start_date,
         end_date=args.end_date,
         lead_time=args.lead_time,
+        sample_interval=args.sample_interval,
         batch_size=args.batch_size,
         train_split_ratio=args.train_split_ratio,
         num_workers=args.num_workers,

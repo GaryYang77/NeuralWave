@@ -335,6 +335,17 @@ def create_npy_dataloaders(
     return train_loader, val_loader
 
 
+def _sample_source_indices(total_samples: int, sample_interval: int = 1) -> np.ndarray:
+    """Return source-sequence start indices while keeping each rollout hourly-continuous."""
+    if sample_interval <= 0:
+        raise ValueError("sample_interval must be a positive integer")
+    indices = np.arange(0, total_samples, sample_interval, dtype=np.int64)
+    logger.info(
+        f"Sample interval={sample_interval}: {total_samples} hourly slots -> {len(indices)} sampled slots"
+    )
+    return indices
+
+
 def create_train_val_dataloaders_from_source(
     spectrum_dir,
     wave_nc,
@@ -352,6 +363,7 @@ def create_train_val_dataloaders_from_source(
     altimetry_nc=None,  #LWF
     lon=None,          #by LWF
     lat=None,          #by LWF
+    sample_interval: int = 1,
 ):
     """Create train/val loaders directly from source spectra and ERA5 wave/wind.
 
@@ -363,8 +375,8 @@ def create_train_val_dataloaders_from_source(
     if total_samples <= 0:
         raise ValueError("time range too short for given lead_time")
 
-    all_indices = np.arange(total_samples)
-    split_idx = int(total_samples * train_split_ratio)
+    all_indices = _sample_source_indices(total_samples, sample_interval)
+    split_idx = int(len(all_indices) * train_split_ratio)
     train_idx = all_indices[:split_idx]; #print('Skip by 20, LWF')
     val_idx = all_indices[split_idx:]
 
@@ -544,6 +556,9 @@ def _make_cache_dir(args) -> str:
         spectrum_part = "-".join(f"{k}:{args.spectrum_dirs[k]}" for k in sorted(args.spectrum_dirs.keys()))
     alt_part = getattr(args, "altimetry_nc", None)  #LWF
     key = f"{args.start_date[:13]}-{args.end_date[:13]}_lead{args.lead_time}_lon{args.lon}_lat{args.lat}"  #LWF, 不再需要文件名
+    sample_interval = getattr(args, "sample_interval", 1)
+    if sample_interval > 1:
+        key += f"_si{sample_interval}"
     region_batch_sizes = getattr(args, "region_batch_sizes", None)
     if region_batch_sizes:
         mapping_str = "-".join(f"{k}:{region_batch_sizes[k]}" for k in sorted(region_batch_sizes.keys()))
