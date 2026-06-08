@@ -14,6 +14,7 @@ from abc import ABC, abstractmethod
 from . import wavetypings
 from . import tendencies
 from . import boundary_process
+from . import gse_alleviation as gse_alleviation_module
 
 def _greatest_common_divisor(a: int, b: int) -> int:
     """计算两个整数的最大公约数"""
@@ -69,7 +70,8 @@ class ModelAdvance(nn.Module):
         k_tendency: tendencies.KTendency = gin.REQUIRED,
         stot_advance: nn.Module = gin.REQUIRED,
         boundary_update_func: Callable = gin.REQUIRED,
-        apply_boundary_func: Callable = gin.REQUIRED
+        apply_boundary_func: Callable = gin.REQUIRED,
+        gse_alleviation: Optional[gse_alleviation_module.GSESpatialAveraging] = None
     ):
         """
         Initialize operator splitting integrator.
@@ -83,6 +85,7 @@ class ModelAdvance(nn.Module):
         self.stot_advance = stot_advance
         self.boundary_update_func = boundary_update_func
         self.apply_boundary_func = apply_boundary_func
+        self.gse_alleviation = gse_alleviation
 
     def forward(self,
         spectra: wavetypings.FieldSpectra,
@@ -113,6 +116,12 @@ class ModelAdvance(nn.Module):
         dt_th = metadata.get('dt_th', 600)
         dt_k = metadata.get('dt_k', 600)
         dt_stot = metadata.get('dt_stot', 300)
+        dt_gse = metadata.get('dt_gse', 0)
+        gse_enabled = (
+            self.gse_alleviation is not None
+            and getattr(self.gse_alleviation, 'enabled', False)
+            and dt_gse > 0
+        )
 
         # 2. 预计算与物理场准备
         land_mask = depth > 0
@@ -154,6 +163,8 @@ class ModelAdvance(nn.Module):
 
         # 3. 静态化时间步循环
         active_dts_int = [int(dt) for dt in [dt_x, dt_y, dt_th, dt_k, dt_stot] if dt > 0]
+        if gse_enabled:
+            active_dts_int.append(int(dt_gse))
         if not active_dts_int:
             return spectra
         dt_min = active_dts_int[0]
@@ -168,6 +179,7 @@ class ModelAdvance(nn.Module):
         should_integrate_th = (step_indices * dt_min % dt_th < 1e-5) if dt_th > 0 else torch.zeros_like(step_indices, dtype=torch.bool)
         should_integrate_k = (step_indices * dt_min % dt_k < 1e-5) if dt_k > 0 else torch.zeros_like(step_indices, dtype=torch.bool)
         should_integrate_stot = (step_indices * dt_min % dt_stot < 1e-5) if dt_stot > 0 else torch.zeros_like(step_indices, dtype=torch.bool)
+        should_integrate_gse = (step_indices * dt_min % dt_gse < 1e-5) if gse_enabled else torch.zeros_like(step_indices, dtype=torch.bool)
         
         # --- 5. 固定长度的 for 循环 (修正版) ---
         for i in range(num_steps):
@@ -222,6 +234,17 @@ class ModelAdvance(nn.Module):
             
             # --- Merge the paths based on yfirst_current ---
             spectra = torch.where(yfirst_current, spectra_y_first_final, spectra_x_first_final)
+
+            # --- GSE spatial averaging, optional and conservative over valid sea cells ---
+            if gse_enabled and should_integrate_gse[i]:
+                spectra = self.gse_alleviation(
+                    spectra,
+                    metadata=physics_metadata,
+                    mask=mask,
+                    dt=dt_gse,
+                )
+                spectra = self.boundary_update_func(torch.clamp(spectra, min=0.0))
+                spectra = self.apply_boundary_func(spectra, boundary_condition, mask)
             
             # --- Spectral integration (half step after spatial) ---
             th_tend = self.th_tendency(spectra, dt=dt_th, metadata=physics_metadata, depth=depth, DdDx=DdDx, DdDy=DdDy)
