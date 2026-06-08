@@ -18,6 +18,14 @@ def _as_tensor(value: torch.Tensor | float, ref: torch.Tensor) -> torch.Tensor:
     return torch.tensor(value, device=ref.device, dtype=ref.dtype)
 
 
+def _is_torch_compiling() -> bool:
+    compiler = getattr(torch, "compiler", None)
+    if compiler is not None and hasattr(compiler, "is_compiling"):
+        return torch.compiler.is_compiling()
+    dynamo = getattr(torch, "_dynamo", None)
+    return bool(dynamo is not None and hasattr(dynamo, "is_compiling") and dynamo.is_compiling())
+
+
 def _add_constant_offset(
     weights: torch.Tensor,
     offset_x: int,
@@ -189,12 +197,15 @@ class GSESpatialAveraging(nn.Module):
             (sx - nx, sy - ny),
         )
         extent = torch.stack([torch.maximum(rx.abs(), ry.abs()).amax() for rx, ry in corners]).amax()
-        if float(extent.detach().cpu().item()) > self.max_corner_extent + 1e-6:
-            raise ValueError(
-                "GSE averaging rectangle exceeds the nine-point stencil: "
-                f"max normalized corner extent={float(extent.detach().cpu().item()):.4f}. "
-                "Reduce dt_gse/alpha or increase grid spacing."
-            )
+        extent_limit = self.max_corner_extent + 1e-6
+        if not _is_torch_compiling():
+            extent_value = float(extent.detach().cpu().item())
+            if extent_value > extent_limit:
+                raise ValueError(
+                    "GSE averaging rectangle exceeds the nine-point stencil: "
+                    f"max normalized corner extent={extent_value:.4f}. "
+                    "Reduce dt_gse/alpha or increase grid spacing."
+                )
 
         weights = Cg.new_zeros((*Cg.shape, 3, 3))
         _add_constant_offset(weights, 0, 0, Cg.new_full(Cg.shape, 1.0 / 3.0))
@@ -226,13 +237,17 @@ class GSESpatialAveraging(nn.Module):
                     mask_xy = ((sign_x == ox) & (sign_y == oy)).to(Cg.dtype)
                     _add_constant_offset(weights, ox, oy, diag_w * mask_xy)
 
-        min_weight = float(weights.amin().detach().cpu().item())
-        if min_weight < -1e-6:
-            raise RuntimeError(f"Negative GSE averaging weight found: {min_weight:.3e}")
+        min_weight = weights.amin()
+        if not _is_torch_compiling():
+            min_weight_value = float(min_weight.detach().cpu().item())
+            if min_weight_value < -1e-6:
+                raise RuntimeError(f"Negative GSE averaging weight found: {min_weight_value:.3e}")
 
         sum_error = (weights.sum(dim=(-1, -2)) - 1.0).abs().amax()
-        if sum_error > 2e-5:
-            raise RuntimeError(f"GSE weights are not normalized; max error={float(sum_error):.3e}")
+        if not _is_torch_compiling():
+            sum_error_value = float(sum_error.detach().cpu().item())
+            if sum_error_value > 2e-5:
+                raise RuntimeError(f"GSE weights are not normalized; max error={sum_error_value:.3e}")
         return weights
 
     def prepare_valid_scatter_weights(

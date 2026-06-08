@@ -42,8 +42,8 @@ integrator.ModelAdvance.gse_alleviation = @gse_alleviation.GSESpatialAveraging()
 
 # GSE alleviation module
 gse_alleviation.GSESpatialAveraging.enabled = True
-gse_alleviation.GSESpatialAveraging.alpha_s = 1.5
-gse_alleviation.GSESpatialAveraging.alpha_n = 1.5
+gse_alleviation.GSESpatialAveraging.alpha_s = 1.0
+gse_alleviation.GSESpatialAveraging.alpha_n = 1.0
 gse_alleviation.GSESpatialAveraging.periodic_x = True
 gse_alleviation.GSESpatialAveraging.periodic_y = False
 gse_alleviation.GSESpatialAveraging.renormalize_land_blocked = True
