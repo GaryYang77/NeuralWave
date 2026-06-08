@@ -27,28 +27,36 @@ def _add_constant_offset(
     weights[..., offset_x + 1, offset_y + 1] = weights[..., offset_x + 1, offset_y + 1] + value
 
 
-def _offset_slices(
-    nx: int,
-    ny: int,
-    offset_x: int,
-    offset_y: int,
-) -> Tuple[slice, slice, slice, slice]:
-    src_x = slice(max(0, -offset_x), nx - max(0, offset_x))
-    tgt_x = slice(max(0, offset_x), nx - max(0, -offset_x))
-    src_y = slice(max(0, -offset_y), ny - max(0, offset_y))
-    tgt_y = slice(max(0, offset_y), ny - max(0, -offset_y))
-    return src_x, tgt_x, src_y, tgt_y
+def _axis_source_target_slices(
+    size: int,
+    offset: int,
+    periodic: bool,
+) -> Tuple[slice, slice]:
+    if periodic:
+        return slice(None), slice(None)
+    return (
+        slice(max(0, -offset), size - max(0, offset)),
+        slice(max(0, offset), size - max(0, -offset)),
+    )
 
 
 def _target_valid_mask_for_source(
     valid_mask: torch.Tensor,
     offset_x: int,
     offset_y: int,
+    periodic_x: bool = False,
+    periodic_y: bool = False,
 ) -> torch.Tensor:
     _, nx, ny = valid_mask.shape
-    src_x, tgt_x, src_y, tgt_y = _offset_slices(nx, ny, offset_x, offset_y)
+    src_x, tgt_x = _axis_source_target_slices(nx, offset_x, periodic_x)
+    src_y, tgt_y = _axis_source_target_slices(ny, offset_y, periodic_y)
+    target_lookup = valid_mask
+    if periodic_x and offset_x != 0:
+        target_lookup = torch.roll(target_lookup, shifts=-offset_x, dims=1)
+    if periodic_y and offset_y != 0:
+        target_lookup = torch.roll(target_lookup, shifts=-offset_y, dims=2)
     out = torch.zeros_like(valid_mask, dtype=torch.bool)
-    out[:, src_x, src_y] = valid_mask[:, tgt_x, tgt_y]
+    out[:, src_x, src_y] = target_lookup[:, tgt_x, tgt_y]
     return out
 
 
@@ -68,6 +76,8 @@ class GSESpatialAveraging(nn.Module):
         alpha_n: float = 1.5,
         renormalize_land_blocked: bool = True,
         preserve_spectral_totals: bool = True,
+        periodic_x: bool = False,
+        periodic_y: bool = False,
         eps: float = 1e-8,
         max_corner_extent: float = 1.0,
     ):
@@ -77,6 +87,8 @@ class GSESpatialAveraging(nn.Module):
         self.alpha_n = alpha_n
         self.renormalize_land_blocked = renormalize_land_blocked
         self.preserve_spectral_totals = preserve_spectral_totals
+        self.periodic_x = periodic_x
+        self.periodic_y = periodic_y
         self.eps = eps
         self.max_corner_extent = max_corner_extent
 
@@ -233,7 +245,13 @@ class GSESpatialAveraging(nn.Module):
 
         for ix, ox in enumerate((-1, 0, 1)):
             for iy, oy in enumerate((-1, 0, 1)):
-                target_mask = _target_valid_mask_for_source(valid_mask, ox, oy).unsqueeze(-1).unsqueeze(-1)
+                target_mask = _target_valid_mask_for_source(
+                    valid_mask,
+                    ox,
+                    oy,
+                    periodic_x=self.periodic_x,
+                    periodic_y=self.periodic_y,
+                ).unsqueeze(-1).unsqueeze(-1)
                 target_mask_f = target_mask.to(dtype=weights.dtype)
                 effective[..., ix, iy] = weights[..., ix, iy] * target_mask_f
                 availability = availability + effective[..., ix, iy]
@@ -267,7 +285,12 @@ class GSESpatialAveraging(nn.Module):
         for ix, ox in enumerate((-1, 0, 1)):
             for iy, oy in enumerate((-1, 0, 1)):
                 contribution = source * effective_weights[..., ix, iy]
-                src_x, tgt_x, src_y, tgt_y = _offset_slices(nx, ny, ox, oy)
+                if self.periodic_x and ox != 0:
+                    contribution = torch.roll(contribution, shifts=ox, dims=1)
+                if self.periodic_y and oy != 0:
+                    contribution = torch.roll(contribution, shifts=oy, dims=2)
+                src_x, tgt_x = _axis_source_target_slices(nx, ox, self.periodic_x)
+                src_y, tgt_y = _axis_source_target_slices(ny, oy, self.periodic_y)
                 out[:, tgt_x, tgt_y, :, :] = out[:, tgt_x, tgt_y, :, :] + contribution[:, src_x, src_y, :, :]
 
         return torch.where(sea_source, out, torch.zeros_like(out))

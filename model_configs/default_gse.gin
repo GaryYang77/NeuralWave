@@ -44,6 +44,8 @@ gse_alleviation.GSESpatialAveraging.alpha_s = 1.5
 gse_alleviation.GSESpatialAveraging.alpha_n = 1.5
 gse_alleviation.GSESpatialAveraging.renormalize_land_blocked = True
 gse_alleviation.GSESpatialAveraging.preserve_spectral_totals = True
+gse_alleviation.GSESpatialAveraging.periodic_x = False
+gse_alleviation.GSESpatialAveraging.periodic_y = False
 gse_alleviation.GSESpatialAveraging.eps = 1e-8
 gse_alleviation.GSESpatialAveraging.max_corner_extent = 1.0
 
