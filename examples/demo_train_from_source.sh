@@ -77,7 +77,7 @@ echo "SWH weight: $SWH_WEIGHT"
   --train-split-ratio "$TRAIN_SPLIT" \
   --num-workers "$NUM_WORKERS" \
   --seed "$SEED" \
-  --no-compile
+  --compile
   
 
 echo "Done. Model should be at: $SAVE_DIR/best_model.pth"
