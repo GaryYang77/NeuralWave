@@ -48,6 +48,9 @@ NO_PREFETCH=false           # disable data prefetch thread
 NO_ASYNC=false              # disable async post-processing
 EVAL=false                  # enable runtime timing/congestion monitor
 SAVE_AS="npy"               # IWP save format: 'nc' or 'npy' (npy = lock-free, faster)
+PRE_CACHE_PATH=""           # empty keeps raw provider by default
+BUILD_PRE_CACHE=false
+FORCE_REBUILD_PRE_CACHE=false
 
 # ---- Parse CLI args ----
 while [[ $# -gt 0 ]]; do
@@ -71,6 +74,9 @@ while [[ $# -gt 0 ]]; do
     --iwp-save-interval) IWP_SAVE_INTERVAL="$2"; shift 2 ;;
     --save-iwp-label) SAVE_IWP_LABEL=true; shift ;;
     --output-params) OUTPUT_PARAMS="$2"; shift 2 ;;
+    --pre-cache-path|--pre-cache) PRE_CACHE_PATH="$2"; shift 2 ;;
+    --build-pre-cache) BUILD_PRE_CACHE=true; shift ;;
+    --force-rebuild-pre-cache) FORCE_REBUILD_PRE_CACHE=true; shift ;;
     --num-workers) NUM_WORKERS="$2"; shift 2 ;;
     --max-outstanding) MAX_OUTSTANDING="$2"; shift 2 ;;
     --no-prefetch) NO_PREFETCH=true; shift ;;
@@ -105,6 +111,9 @@ while [[ $# -gt 0 ]]; do
       echo "  --iwp-save-interval N      Save IWP every N steps (default: 1)"
       echo "  --save-iwp-label           Also save label IWP for comparison"
       echo "  --output-params PARAMS     Params to save, e.g. 'swh,mwd,mwp,stokes'"
+      echo "  --pre-cache-path PATH      Exact cache directory or compatible-cache root"
+      echo "  --build-pre-cache          Build the requested cache before inference"
+      echo "  --force-rebuild-pre-cache  Replace an existing cache when building"
       echo ""
       echo "Threading pipeline options:"
       echo "  --num-workers N            Post-processing thread pool workers (default: 2)"
@@ -154,6 +163,9 @@ if [[ -n "$CHECKPOINT_INI_STATE" ]]; then CMD="$CMD --checkpoint-ini-state \"$CH
 CMD="$CMD --iwp-save-interval $IWP_SAVE_INTERVAL"
 if [[ "$SAVE_IWP_LABEL" == true ]]; then CMD="$CMD --save-iwp-label"; fi
 if [[ -n "$OUTPUT_PARAMS" ]]; then CMD="$CMD --output-params \"$OUTPUT_PARAMS\""; fi
+if [[ -n "$PRE_CACHE_PATH" ]]; then CMD="$CMD --pre-cache-path \"$PRE_CACHE_PATH\""; fi
+if [[ "$BUILD_PRE_CACHE" == true ]]; then CMD="$CMD --build-pre-cache"; fi
+if [[ "$FORCE_REBUILD_PRE_CACHE" == true ]]; then CMD="$CMD --force-rebuild-pre-cache"; fi
 
 # Threading pipeline
 CMD="$CMD --num-workers $NUM_WORKERS"
@@ -194,6 +206,9 @@ echo "Checkpoint Ini State: $CHECKPOINT_INI_STATE"
 echo "IWP Save Interval:    $IWP_SAVE_INTERVAL"
 echo "Save IWP Label:       $SAVE_IWP_LABEL"
 echo "Output Params:        $OUTPUT_PARAMS"
+echo "Pre-cache Path:       ${PRE_CACHE_PATH:-<raw source>}"
+echo "Build Pre-cache:      $BUILD_PRE_CACHE"
+echo "Force Rebuild Cache:  $FORCE_REBUILD_PRE_CACHE"
 echo "------------------------------------------"
 echo "Num Workers:          $NUM_WORKERS"
 echo "Max Outstanding:      $MAX_OUTSTANDING"

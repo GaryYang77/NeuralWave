@@ -39,7 +39,13 @@ import warnings
 from utils.norm_utils import load_input_norm
 from neuralwave import NeuralWave
 from utils.utils import calculate_wave_parameters, calculate_stokes_drift_vector_e2e, _wavenumber_from_omega_np
-from dataset_source import StepWiseDataProvider
+from dataset_source import (
+    CachedStepWiseDataProvider,
+    E2EPrecacheBuilder,
+    StepWiseDataProvider,
+    find_e2e_pre_cache_dir,
+    resolve_e2e_pre_cache_dir,
+)
 
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
@@ -70,10 +76,7 @@ class _SuppressIndexWarning(logging.Filter):
 
 logging.getLogger().addFilter(_SuppressIndexWarning())
 
-# Read/write lock separation: GRIB decoding does not depend on HDF5, no lock needed.
-# _nc_read_lock  — protects .sel() reads on pre-opened ERA5 NC handles (held briefly)
-# _nc_write_lock — protects checkpoint NC writes (infrequent, typically once per month)
-_nc_read_lock = threading.Lock()
+# Checkpoint NetCDF writes can overlap post-processing workers.
 _nc_write_lock = threading.Lock()
 
 
@@ -93,6 +96,215 @@ def setup_directories(results_dir: str):
     ]
     for subdir in subdirs:
         os.makedirs(os.path.join(results_dir, subdir), exist_ok=True)
+
+
+class TimedDataProvider:
+    """Thread-safe timing proxy for raw and cached E2E providers."""
+
+    def __init__(self, provider):
+        self._provider = provider
+        self._lock = threading.Lock()
+        self._initial_load_seconds = 0.0
+        self._initial_load_count = 0
+        self._step_load_seconds = 0.0
+        self._step_load_count = 0
+
+    def __getattr__(self, name):
+        return getattr(self._provider, name)
+
+    @property
+    def provider_type(self) -> str:
+        return type(self._provider).__name__
+
+    def load_initial_spectrum(self, timestamp):
+        started = time.perf_counter()
+        result = self._provider.load_initial_spectrum(timestamp)
+        elapsed = time.perf_counter() - started
+        with self._lock:
+            self._initial_load_seconds += elapsed
+            self._initial_load_count += 1
+        return result
+
+    def load_step_data(self, timestamp):
+        started = time.perf_counter()
+        result = self._provider.load_step_data(timestamp)
+        elapsed = time.perf_counter() - started
+        with self._lock:
+            self._step_load_seconds += elapsed
+            self._step_load_count += 1
+        return result
+
+    def timing_summary(self) -> Dict[str, float | int]:
+        with self._lock:
+            step_mean = self._step_load_seconds / max(self._step_load_count, 1)
+            initial_mean = self._initial_load_seconds / max(self._initial_load_count, 1)
+            return {
+                "initial_load_total_seconds": self._initial_load_seconds,
+                "initial_load_mean_seconds": initial_mean,
+                "initial_load_count": self._initial_load_count,
+                "step_load_total_seconds": self._step_load_seconds,
+                "step_load_mean_seconds": step_mean,
+                "step_load_count": self._step_load_count,
+                "total_seconds": self._initial_load_seconds + self._step_load_seconds,
+            }
+
+    def close(self):
+        self._provider.close()
+
+
+def _resolve_requested_pre_cache_dir(
+    *,
+    pre_cache_path,
+    build_pre_cache,
+    force_rebuild_pre_cache=False,
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    rescale_forcings,
+    norm_stats_path,
+    require_start_coverage,
+):
+    ensure_cache = bool(build_pre_cache or force_rebuild_pre_cache)
+
+    if pre_cache_path:
+        path = os.path.abspath(pre_cache_path)
+        if os.path.isfile(os.path.join(path, "manifest.json")):
+            return path
+
+        if not force_rebuild_pre_cache:
+            try:
+                return find_e2e_pre_cache_dir(
+                    spectrum_dir=spectrum_dir,
+                    wave_nc=wave_nc,
+                    wind_nc=wind_nc,
+                    start_date=start_date,
+                    end_date=end_date,
+                    pre_cache_root=path,
+                    rescale_forcings=rescale_forcings,
+                    norm_stats_path=norm_stats_path if rescale_forcings else None,
+                    require_start_coverage=require_start_coverage,
+                )
+            except FileNotFoundError:
+                if not ensure_cache:
+                    raise
+
+        return resolve_e2e_pre_cache_dir(
+            spectrum_dir=spectrum_dir,
+            wave_nc=wave_nc,
+            wind_nc=wind_nc,
+            start_date=start_date,
+            end_date=end_date,
+            pre_cache_root=path,
+        )
+
+    if ensure_cache:
+        if not force_rebuild_pre_cache:
+            try:
+                return find_e2e_pre_cache_dir(
+                    spectrum_dir=spectrum_dir,
+                    wave_nc=wave_nc,
+                    wind_nc=wind_nc,
+                    start_date=start_date,
+                    end_date=end_date,
+                    rescale_forcings=rescale_forcings,
+                    norm_stats_path=norm_stats_path if rescale_forcings else None,
+                    require_start_coverage=require_start_coverage,
+                )
+            except FileNotFoundError:
+                pass
+        return resolve_e2e_pre_cache_dir(
+            spectrum_dir=spectrum_dir,
+            wave_nc=wave_nc,
+            wind_nc=wind_nc,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    return None
+
+
+def _prepare_e2e_provider(
+    *,
+    pre_cache_path,
+    build_pre_cache,
+    force_rebuild_pre_cache,
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    rescale_forcings,
+    norm_stats_path,
+    checkpoint_ini_state,
+):
+    cache_dir = _resolve_requested_pre_cache_dir(
+        pre_cache_path=pre_cache_path,
+        build_pre_cache=build_pre_cache,
+        force_rebuild_pre_cache=force_rebuild_pre_cache,
+        spectrum_dir=spectrum_dir,
+        wave_nc=wave_nc,
+        wind_nc=wind_nc,
+        start_date=start_date,
+        end_date=end_date,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path,
+        require_start_coverage=not bool(checkpoint_ini_state),
+    )
+    should_build = bool(build_pre_cache or force_rebuild_pre_cache) and (
+        force_rebuild_pre_cache
+        or not cache_dir
+        or not os.path.isfile(os.path.join(cache_dir, "manifest.json"))
+    )
+    if should_build:
+        cache_root = os.path.dirname(cache_dir)
+        cache_name = os.path.basename(cache_dir)
+        builder = E2EPrecacheBuilder(
+            spectrum_dir=spectrum_dir,
+            wave_nc=wave_nc,
+            wind_nc=wind_nc,
+            start_date=start_date,
+            end_date=end_date,
+            pre_cache_root=cache_root,
+            pre_cache_name=cache_name,
+            force=force_rebuild_pre_cache,
+            rescale_forcings=rescale_forcings,
+            norm_stats_path=norm_stats_path if rescale_forcings else None,
+        )
+        cache_dir = builder.build()
+        logger.info("Built E2E pre-cache at %s", cache_dir)
+
+    if cache_dir:
+        exact_cache_path = bool(
+            pre_cache_path
+            and os.path.isfile(
+                os.path.join(os.path.abspath(pre_cache_path), "manifest.json")
+            )
+        )
+        provider = CachedStepWiseDataProvider(
+            cache_dir,
+            spectrum_root_dir=spectrum_dir,
+            wave_nc_path=wave_nc,
+            wind_nc_path=wind_nc,
+            rescale_forcings=rescale_forcings,
+            norm_stats_path=norm_stats_path if rescale_forcings else None,
+            validate_sources=not exact_cache_path,
+        )
+        if exact_cache_path:
+            logger.info(
+                "Using explicitly trusted E2E pre-cache; source fingerprint validation skipped"
+            )
+        logger.info("Using E2E pre-cache: %s", cache_dir)
+        return TimedDataProvider(provider), cache_dir
+
+    provider = StepWiseDataProvider(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        rescale_forcings=rescale_forcings,
+        norm_stats_path=norm_stats_path if rescale_forcings else None,
+    )
+    return TimedDataProvider(provider), None
 
 
 # ============================================================================
@@ -134,7 +346,7 @@ def load_model(
     if model_path:
         logger.info(f"Loading model weights from {model_path}")
         state_dict = torch.load(model_path, map_location=device)
-        if not args.compile:
+        if not compile_model:
             prefix = "_orig_mod." #去除前缀
             state_dict = {k[len(prefix):]: v for k, v in state_dict.items() if k.startswith(prefix)} or state_dict
         model.load_state_dict(state_dict)
@@ -447,7 +659,7 @@ def _compute_iwp_single_step(
 # ============================================================================
 
 class StepDataPrefetcher:
-    """Background thread that prefetches next step's NC data, overlapping I/O with GPU inference.
+    """Background thread that prefetches provider data while inference runs.
 
     Usage::
 
@@ -459,7 +671,7 @@ class StepDataPrefetcher:
         prefetcher.close()
     """
 
-    def __init__(self, provider: StepWiseDataProvider, target_times: list):
+    def __init__(self, provider, target_times: list):
         self._provider = provider
         self._times = list(target_times)
         self._queue: queue.Queue = queue.Queue(maxsize=2)
@@ -473,38 +685,12 @@ class StepDataPrefetcher:
         self._thread.start()
 
     def _run(self):
-        """Background loop: load each step's data sequentially into the queue.
-
-        I/O split strategy:
-          - GRIB/cfgrib spectrum decoding: independent of HDF5, **no lock**
-          - ERA5 NC handle .sel(): uses _nc_read_lock **briefly**
-        """
+        """Load each step through the public provider interface."""
         try:
             for ts in self._times:
                 if self._stop_event.is_set():
                     break
-                # 1) GRIB spectrum — no lock (cfgrib/eccodes independent of HDF5)
-                spec = self._provider._read_single_spectrum(ts)
-                spec = np.nan_to_num(spec, nan=0.0)
-
-                # 2) ERA5 forcings — brief read lock (protects pre-opened NC handle .sel())
-                with _nc_read_lock:
-                    era5 = self._provider._read_single_step_forcings(ts)
-
-                # 3) Assemble Tensors (consistent with load_step_data)
-                spec_label = torch.from_numpy(spec).float().unsqueeze(0).unsqueeze(0)
-                forcings = torch.from_numpy(era5['forcings']).float().unsqueeze(0).unsqueeze(0)
-                bathy = torch.from_numpy(era5['bathy']).float().unsqueeze(0).unsqueeze(0)
-                mask = torch.from_numpy(era5['mask']).bool()
-                mask = mask.unsqueeze(0).unsqueeze(0).unsqueeze(-1)
-
-                data = {
-                    'spec_label': spec_label,
-                    'forcings': forcings,
-                    'bathy': bathy,
-                    'mask': mask,
-                }
-                self._queue.put(data)
+                self._queue.put(self._provider.load_step_data(ts))
         except Exception as e:
             self._error = e
             logger.error(f"Prefetcher thread error: {e}", exc_info=True)
@@ -813,6 +999,9 @@ def run_e2e_inference(
     enable_async: bool = True,
     eval_mode: bool = False,
     save_as: str = 'nc',
+    pre_cache_path: Optional[str] = None,
+    build_pre_cache: bool = False,
+    force_rebuild_pre_cache: bool = False,
 ):
     """E2E step-by-step streaming inference main function (multi-threaded pipeline).
 
@@ -840,7 +1029,14 @@ def run_e2e_inference(
         Enable performance monitoring (real-time pre/gpu/post timing and thread congestion output)
     save_as : str
         IWP save format: 'nc' or 'npy'. 'npy' requires no HDF5 lock and is significantly faster.
+    pre_cache_path : str or None
+        Exact E2E cache directory, or a cache root used for compatible-cache discovery.
+    build_pre_cache : bool
+        Ensure a compatible hourly cache exists, building one only when needed.
+    force_rebuild_pre_cache : bool
+        Rebuild the requested cache even when a compatible cache already exists.
     """
+    t_run_start = time.perf_counter()
     # Validate save_as
     save_as = save_as.strip().lower()
     if save_as not in ('nc', 'npy'):
@@ -859,14 +1055,20 @@ def run_e2e_inference(
     logging.getLogger().addHandler(file_handler)
     logger.info(f"Log file: {log_file}")
 
-    # 3. Initialize StepWiseDataProvider
-    logger.info("Initializing StepWiseDataProvider...")
-    provider = StepWiseDataProvider(
-        spectrum_root_dir=spectrum_dir,
-        wave_nc_path=wave_nc,
-        wind_nc_path=wind_nc,
+    # 3. Initialize raw or cached provider behind the same public API.
+    logger.info("Initializing E2E data provider...")
+    provider, cache_dir = _prepare_e2e_provider(
+        pre_cache_path=pre_cache_path,
+        build_pre_cache=build_pre_cache,
+        force_rebuild_pre_cache=force_rebuild_pre_cache,
+        spectrum_dir=spectrum_dir,
+        wave_nc=wave_nc,
+        wind_nc=wind_nc,
+        start_date=start_date,
+        end_date=end_date,
         rescale_forcings=rescale_forcings,
-        norm_stats_path=norm_stats_path if rescale_forcings else None,
+        norm_stats_path=norm_stats_path,
+        checkpoint_ini_state=checkpoint_ini_state,
     )
     ds_info = {
         'lon': np.asarray(provider.spec_lon),
@@ -902,16 +1104,31 @@ def run_e2e_inference(
         effective_start = ckpt_ts
         logger.info(f"Resuming from checkpoint: {checkpoint_ini_state}, start_date overridden to {effective_start}")
     else:
-        logger.info(f"Loading initial spectrum from source for {effective_start}")
+        logger.info(f"Loading initial spectrum from provider for {effective_start}")
         spec_next = provider.load_initial_spectrum(effective_start)
+
+    time_steps = pd.date_range(start=effective_start, end=effective_end, freq='h')
+    total_steps = len(time_steps) - 1  # first is initial state
+    target_times = time_steps[1:]
+    logger.info(f"E2E inference: {effective_start} → {effective_end}, total steps = {total_steps}")
+
+    if total_steps <= 0:
+        logger.warning("No steps to run (start_date >= end_date or only 1 time point). Exiting.")
+        provider.close()
+        logging.getLogger().removeHandler(file_handler)
+        file_handler.close()
+        return
+
+    if cache_dir:
+        required_start = effective_start if not checkpoint_ini_state else target_times[0]
+        provider.validate_time_range(required_start, effective_end)
 
     # 7.5 Precompute Stokes drift weights after the effective start time is known.
     # Bathymetry is static; compute once to avoid per-step Newton iteration.
+    first_step_data = provider.load_step_data(target_times[0])
     stokes_cache: Optional[Dict[str, np.ndarray]] = None
     try:
-        with _nc_read_lock:
-            init_era5 = provider._read_single_step_forcings(effective_start)
-        init_bathy = init_era5['bathy']  # [W, H]
+        init_bathy = first_step_data['bathy'][0, 0].numpy()
         logger.info(f"Pre-computing Stokes drift weights (bathy shape={init_bathy.shape})...")
         stokes_cache = _precompute_stokes_weights(
             ds_info['freq'], ds_info['theta'], init_bathy[np.newaxis], g=9.81,
@@ -920,16 +1137,6 @@ def run_e2e_inference(
     except Exception as e:
         logger.warning(f"Failed to precompute Stokes weights, will fallback to per-step Newton: {e}")
         stokes_cache = None
-
-    time_steps = pd.date_range(start=effective_start, end=effective_end, freq='H')
-    total_steps = len(time_steps) - 1  # first is initial state
-    logger.info(f"E2E inference: {effective_start} → {effective_end}, total steps = {total_steps}")
-
-    if total_steps <= 0:
-        logger.warning("No steps to run (start_date >= end_date or only 1 time point). Exiting.")
-        logging.getLogger().removeHandler(file_handler)
-        file_handler.close()
-        return
 
     # 8. Parse checkpoint times → set of pd.Timestamp
     ckpt_set: set = set()
@@ -940,12 +1147,11 @@ def run_e2e_inference(
 
     # 9. Main inference loop (multi-threaded pipeline)
     spec_next = spec_next.to(device)
-    target_times = time_steps[1:]  # exclude initial time
 
     # ---- Initialize Prefetcher ----
     prefetcher: Optional[StepDataPrefetcher] = None
     if enable_prefetch:
-        prefetcher = StepDataPrefetcher(provider, target_times)
+        prefetcher = StepDataPrefetcher(provider, target_times[1:])
         prefetcher.start()
         logger.info(f"Prefetch thread started (queue_size=2)")
 
@@ -975,20 +1181,13 @@ def run_e2e_inference(
 
             # ---- A. Get data (prefetch or sync) ----
             t_pre_start = time.perf_counter()
-            if prefetcher is not None:
+            if step == 0:
+                step_data = first_step_data
+                first_step_data = None
+            elif prefetcher is not None:
                 step_data = prefetcher.get()
             else:
-                # Sync loading: split GRIB (no lock) + ERA5 (read lock)
-                spec_sync = provider._read_single_spectrum(current_time)
-                spec_sync = np.nan_to_num(spec_sync, nan=0.0)
-                with _nc_read_lock:
-                    era5_sync = provider._read_single_step_forcings(current_time)
-                step_data = {
-                    'spec_label': torch.from_numpy(spec_sync).float().unsqueeze(0).unsqueeze(0),
-                    'forcings': torch.from_numpy(era5_sync['forcings']).float().unsqueeze(0).unsqueeze(0),
-                    'bathy': torch.from_numpy(era5_sync['bathy']).float().unsqueeze(0).unsqueeze(0),
-                    'mask': torch.from_numpy(era5_sync['mask']).bool().unsqueeze(0).unsqueeze(0).unsqueeze(-1),
-                }
+                step_data = provider.load_step_data(current_time)
             pre_dt = time.perf_counter() - t_pre_start
             pre_total += pre_dt
             pre_count += 1
@@ -1168,9 +1367,49 @@ def run_e2e_inference(
             prefetcher.close()
         if postprocessor is not None:
             postprocessor.shutdown()
+        provider.close()
 
     t_loop_end = time.perf_counter()
     elapsed = t_loop_end - t_loop_start
+    t_run_end = time.perf_counter()
+    provider_timing = provider.timing_summary()
+    runtime_summary = {
+        "provider_type": provider.provider_type,
+        "cache_dir": cache_dir,
+        "device": str(device),
+        "effective_start": str(effective_start),
+        "effective_end": str(effective_end),
+        "total_steps": total_steps,
+        "total_runtime_seconds": t_run_end - t_run_start,
+        "loop_runtime_seconds": elapsed,
+        "pipeline": {
+            "prefetch": bool(enable_prefetch),
+            "async_postprocessing": bool(enable_async),
+            "postprocess_workers": int(num_workers),
+            "max_outstanding": int(max_outstanding),
+        },
+        "provider_load": provider_timing,
+        "main_thread_wait": {
+            "total_seconds": pre_total,
+            "mean_seconds": pre_total / max(pre_count, 1),
+            "count": pre_count,
+        },
+        "inference": {
+            "total_seconds": infer_total,
+            "mean_seconds": infer_total / max(infer_count, 1),
+            "count": infer_count,
+        },
+        "postprocessing": {
+            "total_seconds": post_total,
+            "mean_seconds": post_total / post_count if post_count else None,
+            "count": post_count,
+        },
+    }
+    runtime_summary_path = os.path.join(results_dir, "metrics", "runtime_summary.json")
+    runtime_summary_tmp = runtime_summary_path + ".tmp"
+    with open(runtime_summary_tmp, "w", encoding="utf-8") as file:
+        json.dump(runtime_summary, file, indent=2, sort_keys=True)
+    os.replace(runtime_summary_tmp, runtime_summary_path)
 
     logger.info("=" * 60)
     logger.info("E2E inference completed successfully!")
@@ -1179,6 +1418,12 @@ def run_e2e_inference(
     logger.info(f"  Wall time : {elapsed:.1f}s ({elapsed / total_steps:.3f}s/step)")
     logger.info(f"  Pipeline  : prefetch={'ON' if enable_prefetch else 'OFF'}, "
                 f"async={'ON' if enable_async else 'OFF'}, workers={num_workers}")
+    logger.info(
+        "  Provider  : %s, load=%.3fs total (%.4fs/step load)",
+        provider.provider_type,
+        provider_timing["total_seconds"],
+        provider_timing["step_load_mean_seconds"],
+    )
     if eval_mode:
         avg_pre_ms = (pre_total / max(pre_count, 1))
         avg_infer_ms = (infer_total / max(infer_count, 1))
@@ -1196,6 +1441,7 @@ def run_e2e_inference(
     # Remove file handler
     logging.getLogger().removeHandler(file_handler)
     file_handler.close()
+    return runtime_summary
 
 
 # ============================================================================
@@ -1274,6 +1520,19 @@ Examples:
                         help='Also save label IWP for comparison')
     parser.add_argument('--output-params', type=str, default=None,
                         help="Params to save, e.g. 'swh,mwd,mwp,stokes'")
+    parser.add_argument(
+        '--pre-cache-path',
+        type=str,
+        default=None,
+        help=(
+            'Hourly E2E pre-cache directory. A path containing manifest.json is used '
+            'exactly; otherwise it is treated as a cache root for compatible-cache discovery.'
+        ),
+    )
+    parser.add_argument('--build-pre-cache', action='store_true',
+                        help='Build an E2E pre-cache only if no compatible cache exists')
+    parser.add_argument('--force-rebuild-pre-cache', action='store_true',
+                        help='Force rebuilding instead of reusing a compatible E2E pre-cache')
 
     # Threading pipeline
     parser.add_argument('--num-workers', type=int, default=2,
@@ -1326,4 +1585,7 @@ Examples:
         enable_async=not args.no_async,
         eval_mode=args.eval,
         save_as=args.save_as,
+        pre_cache_path=args.pre_cache_path,
+        build_pre_cache=args.build_pre_cache,
+        force_rebuild_pre_cache=args.force_rebuild_pre_cache,
     )
