@@ -130,12 +130,12 @@ CONFIG = {
         
         # Time stepping parameters
         'dt_global': 3600,  # Global time step (seconds)
-        'dt_x': 3600,       # X-direction time step
-        'dt_y': 3600,       # Y-direction time step
+        'dt_x': 1800,       # X-direction time step
+        'dt_y': 1800,       # Y-direction time step
         'dt_th': 0,       # Theta direction time step
         'dt_k': 0,        # Wavenumber time step
         'dt_stot': 3600,     # Source term time step
-        'dt_gse': 3600,     # GSE spatial averaging time step
+        'dt_gse': 1800,     # GSE spatial averaging time step
         'yfirst': True,     # Y-first ordering
         
         # Scaling factors
