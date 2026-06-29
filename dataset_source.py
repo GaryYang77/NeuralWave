@@ -1,13 +1,224 @@
 import os
 import json
+import re
+import shutil
+import time
+from pathlib import Path
 import numpy as np
 import pandas as pd
 import xarray as xr
 import torch
 from torch.utils.data import Dataset
+from tqdm import tqdm
 import warnings
 # 忽略非关键警告
 warnings.filterwarnings("ignore")
+
+
+E2E_PRECACHE_FORMAT_VERSION = 1
+
+
+def _canonical_path(path):
+    return os.path.abspath(os.path.expanduser(str(path)))
+
+
+def _sanitize_cache_tag(value):
+    text = re.sub(r"[^0-9A-Za-z]+", "_", str(value).strip())
+    return re.sub(r"_+", "_", text).strip("_").lower() or "unknown"
+
+
+def _timestamp_tag(timestamp):
+    return pd.Timestamp(timestamp).strftime("%Y%m%d%H")
+
+
+def _hourly_cache_filename(timestamp):
+    return f"cache_{pd.Timestamp(timestamp).strftime('%Y_%m_%d_%H')}.npz"
+
+
+def _infer_region_tag(spectrum_dir):
+    path = Path(str(spectrum_dir)).resolve()
+    name = path.name
+    if name.startswith("wave_spectrum_nc_") and path.parent.name:
+        name = path.parent.name
+    return _sanitize_cache_tag(name)
+
+
+def _infer_nc_source_tag(path, kind):
+    stem = Path(str(path)).stem
+    if "era5" in stem.lower():
+        return f"ERA5{kind}"
+    return _sanitize_cache_tag(stem)
+
+
+def make_e2e_pre_cache_name(spectrum_dir, wave_nc, wind_nc, start_date, end_date):
+    region_tag = _infer_region_tag(spectrum_dir)
+    wave_tag = _infer_nc_source_tag(wave_nc, "wave")
+    wind_tag = _infer_nc_source_tag(wind_nc, "wind")
+    return f"{region_tag}_{wave_tag}_{wind_tag}_{_timestamp_tag(start_date)}-{_timestamp_tag(end_date)}"
+
+
+def resolve_e2e_pre_cache_root(pre_cache_root=None):
+    if pre_cache_root:
+        return _canonical_path(pre_cache_root)
+    return _canonical_path(Path(__file__).resolve().parent.parent / "e2e_cache")
+
+
+def resolve_e2e_pre_cache_dir(
+    *,
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    pre_cache_root=None,
+    pre_cache_name=None,
+):
+    root = resolve_e2e_pre_cache_root(pre_cache_root)
+    name = pre_cache_name or make_e2e_pre_cache_name(
+        spectrum_dir, wave_nc, wind_nc, start_date, end_date
+    )
+    return os.path.join(root, name)
+
+
+def _file_fingerprint(path):
+    full = _canonical_path(path)
+    stat = os.stat(full)
+    return {
+        "path": full,
+        "size": int(stat.st_size),
+        "mtime": float(stat.st_mtime),
+    }
+
+
+def _spectrum_dir_fingerprint(path):
+    full = _canonical_path(path)
+    file_count = 0
+    total_size = 0
+    latest_mtime = 0.0
+    for root, _dirs, files in os.walk(full):
+        for name in files:
+            if not name.endswith((".nc", ".grib")):
+                continue
+            file_count += 1
+            stat = os.stat(os.path.join(root, name))
+            total_size += int(stat.st_size)
+            latest_mtime = max(latest_mtime, float(stat.st_mtime))
+    return {
+        "path": full,
+        "file_count": int(file_count),
+        "total_size": int(total_size),
+        "latest_mtime": float(latest_mtime),
+    }
+
+
+def _build_e2e_source_manifest(spectrum_dir, wave_nc, wind_nc, norm_stats_path=None):
+    return {
+        "spectrum_dir": _spectrum_dir_fingerprint(spectrum_dir),
+        "wave_nc": _file_fingerprint(wave_nc),
+        "wind_nc": _file_fingerprint(wind_nc),
+        "norm_stats_path": _file_fingerprint(norm_stats_path) if norm_stats_path else None,
+    }
+
+
+def _write_json(path, payload):
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(payload, file, indent=2, sort_keys=True)
+
+
+def _read_json(path):
+    with open(path, "r", encoding="utf-8") as file:
+        return json.load(file)
+
+
+def _manifest_matches_request(
+    manifest,
+    *,
+    sources,
+    rescale_forcings,
+    norm_stats_path,
+):
+    preprocessing = manifest.get("preprocessing", {})
+    expected_norm_path = _canonical_path(norm_stats_path) if norm_stats_path else None
+    return (
+        manifest.get("format_version") == E2E_PRECACHE_FORMAT_VERSION
+        and manifest.get("status") == "complete"
+        and manifest.get("sources") == sources
+        and bool(preprocessing.get("rescale_forcings")) == bool(rescale_forcings)
+        and preprocessing.get("norm_stats_path") == expected_norm_path
+    )
+
+
+def _manifest_preprocessing_matches_request(
+    manifest,
+    *,
+    rescale_forcings,
+    norm_stats_path,
+):
+    preprocessing = manifest.get("preprocessing", {})
+    expected_norm_path = _canonical_path(norm_stats_path) if norm_stats_path else None
+    return (
+        bool(preprocessing.get("rescale_forcings")) == bool(rescale_forcings)
+        and preprocessing.get("norm_stats_path") == expected_norm_path
+    )
+
+
+def find_e2e_pre_cache_dir(
+    *,
+    spectrum_dir,
+    wave_nc,
+    wind_nc,
+    start_date,
+    end_date,
+    pre_cache_root=None,
+    rescale_forcings=False,
+    norm_stats_path=None,
+    require_start_coverage=True,
+):
+    root = resolve_e2e_pre_cache_root(pre_cache_root)
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"E2E pre-cache root does not exist: {root}")
+
+    requested_start = pd.Timestamp(start_date)
+    requested_end = pd.Timestamp(end_date)
+    sources = _build_e2e_source_manifest(
+        spectrum_dir,
+        wave_nc,
+        wind_nc,
+        norm_stats_path=norm_stats_path if rescale_forcings else None,
+    )
+    candidates = []
+    for name in sorted(os.listdir(root)):
+        cache_dir = os.path.join(root, name)
+        manifest_path = os.path.join(cache_dir, "manifest.json")
+        if not os.path.isdir(cache_dir) or not os.path.isfile(manifest_path):
+            continue
+        try:
+            manifest = _read_json(manifest_path)
+            if not _manifest_matches_request(
+                manifest,
+                sources=sources,
+                rescale_forcings=rescale_forcings,
+                norm_stats_path=norm_stats_path if rescale_forcings else None,
+            ):
+                continue
+            coverage = manifest.get("coverage", {})
+            cache_start = pd.Timestamp(coverage["start"])
+            cache_end = pd.Timestamp(coverage["end"])
+            if requested_end > cache_end:
+                continue
+            if require_start_coverage and requested_start < cache_start:
+                continue
+            candidates.append((int(coverage.get("time_count", 0)), str(cache_start), cache_dir))
+        except (KeyError, OSError, TypeError, ValueError):
+            continue
+
+    if not candidates:
+        raise FileNotFoundError(
+            "No compatible E2E pre-cache found under "
+            f"{root} for requested coverage [{requested_start}, {requested_end}]"
+        )
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+    return candidates[0][2]
 
 class WaveSequenceDataset(Dataset):
     def __init__(self,
@@ -1485,3 +1696,446 @@ class StepWiseDataProvider:
             'bathy': bathy,
             'mask': mask,
         }
+
+    def close(self) -> None:
+        if getattr(self, "ds_wave", None) is not None:
+            self.ds_wave.close()
+            self.ds_wave = None
+        if getattr(self, "ds_wind", None) is not None:
+            self.ds_wind.close()
+            self.ds_wind = None
+
+
+class CachedStepWiseDataProvider:
+    """Step-wise Torch provider backed by backend-neutral hourly NPZ files."""
+
+    def __init__(
+        self,
+        cache_dir,
+        *,
+        spectrum_root_dir=None,
+        wave_nc_path=None,
+        wind_nc_path=None,
+        start_date=None,
+        end_date=None,
+        rescale_forcings=False,
+        norm_stats_path=None,
+        validate_sources=True,
+    ):
+        self.cache_dir = _canonical_path(cache_dir)
+        self.hourly_dir = os.path.join(self.cache_dir, "hourly")
+        self.manifest_path = os.path.join(self.cache_dir, "manifest.json")
+        self.coords_path = os.path.join(self.cache_dir, "coords.npz")
+
+        if not os.path.isfile(self.manifest_path):
+            raise FileNotFoundError(f"Missing E2E pre-cache manifest: {self.manifest_path}")
+        self.manifest = _read_json(self.manifest_path)
+        if self.manifest.get("format_version") != E2E_PRECACHE_FORMAT_VERSION:
+            raise RuntimeError(
+                "Unsupported E2E pre-cache format_version "
+                f"{self.manifest.get('format_version')}; expected {E2E_PRECACHE_FORMAT_VERSION}"
+            )
+        if self.manifest.get("status") != "complete":
+            raise RuntimeError(f"E2E pre-cache is not complete: {self.cache_dir}")
+        if not os.path.isdir(self.hourly_dir):
+            raise FileNotFoundError(f"Missing E2E pre-cache hourly directory: {self.hourly_dir}")
+
+        if not _manifest_preprocessing_matches_request(
+            self.manifest,
+            rescale_forcings=rescale_forcings,
+            norm_stats_path=norm_stats_path if rescale_forcings else None,
+        ):
+            raise RuntimeError(
+                "E2E pre-cache preprocessing mismatch. "
+                "Rebuild the cache for the requested normalization settings."
+            )
+
+        if validate_sources and spectrum_root_dir and wave_nc_path and wind_nc_path:
+            sources = _build_e2e_source_manifest(
+                spectrum_root_dir,
+                wave_nc_path,
+                wind_nc_path,
+                norm_stats_path=norm_stats_path if rescale_forcings else None,
+            )
+            if self.manifest.get("sources") != sources:
+                raise RuntimeError(
+                    "E2E pre-cache source mismatch. "
+                    "Rebuild the cache for the requested inputs."
+                )
+
+        if os.path.isfile(self.coords_path):
+            with np.load(self.coords_path, allow_pickle=False) as coords:
+                if set(coords.files) != {"lon", "lat"}:
+                    raise RuntimeError(
+                        f"Invalid E2E pre-cache coordinates in {self.coords_path}: "
+                        f"expected lon/lat, got {sorted(coords.files)}"
+                    )
+                self.spec_lon = np.asarray(coords["lon"], dtype=np.float32)
+                self.spec_lat = np.asarray(coords["lat"], dtype=np.float32)
+        else:
+            grid = self.manifest.get("grid", {})
+            self.spec_lon = np.asarray(grid.get("lon", []), dtype=np.float32)
+            self.spec_lat = np.asarray(grid.get("lat", []), dtype=np.float32)
+
+        grid = self.manifest.get("grid", {})
+        self.target_spec_shape = tuple(grid.get("shape", [len(self.spec_lon), len(self.spec_lat)]))
+        if (
+            len(self.target_spec_shape) != 2
+            or self.target_spec_shape != (len(self.spec_lon), len(self.spec_lat))
+        ):
+            raise RuntimeError(
+                "Invalid E2E pre-cache grid: coordinate lengths do not match manifest shape"
+            )
+        arrays = self.manifest.get("arrays", {})
+        self.bathy_mode = arrays.get("bathy_mode", "static")
+        self.mask_mode = arrays.get("mask_mode", "static")
+        self.static_bathy = None
+        self.static_mask = None
+        if self.bathy_mode == "static":
+            self.static_bathy = np.load(
+                os.path.join(self.cache_dir, "static_bathy.npy"), allow_pickle=False
+            )
+            self._validate_array(
+                self.static_bathy, "static_bathy", np.float32, self.target_spec_shape
+            )
+        if self.mask_mode == "static":
+            self.static_mask = np.load(
+                os.path.join(self.cache_dir, "static_mask.npy"), allow_pickle=False
+            )
+            self._validate_array(
+                self.static_mask, "static_mask", np.bool_, self.target_spec_shape
+            )
+
+        if start_date is not None and end_date is not None:
+            self.validate_time_range(start_date, end_date)
+
+    def _hourly_path(self, timestamp):
+        return os.path.join(self.hourly_dir, _hourly_cache_filename(timestamp))
+
+    @staticmethod
+    def _validate_array(array, name, dtype, shape):
+        if array.dtype != np.dtype(dtype):
+            raise RuntimeError(
+                f"Invalid E2E pre-cache array {name}: dtype={array.dtype}, "
+                f"expected {np.dtype(dtype)}"
+            )
+        if tuple(array.shape) != tuple(shape):
+            raise RuntimeError(
+                f"Invalid E2E pre-cache array {name}: shape={array.shape}, expected {shape}"
+            )
+
+    def validate_time_range(self, start_date, end_date):
+        start_ts = pd.Timestamp(start_date)
+        end_ts = pd.Timestamp(end_date)
+        coverage = self.manifest.get("coverage", {})
+        cache_start = pd.Timestamp(coverage.get("start"))
+        cache_end = pd.Timestamp(coverage.get("end"))
+        if start_ts < cache_start or end_ts > cache_end:
+            raise RuntimeError(
+                "E2E pre-cache coverage mismatch: "
+                f"requested [{start_ts}, {end_ts}] but cache covers [{cache_start}, {cache_end}]"
+            )
+        for timestamp in pd.date_range(start=start_ts, end=end_ts, freq="h"):
+            path = self._hourly_path(timestamp)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(
+                    f"Missing hourly E2E pre-cache file for {timestamp}: {path}"
+                )
+
+    def _read_hourly(self, timestamp):
+        path = self._hourly_path(timestamp)
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Missing hourly E2E pre-cache file for {timestamp}: {path}")
+        with np.load(path, allow_pickle=False) as data:
+            expected_keys = {"spectrum", "forcing"}
+            if self.bathy_mode != "static":
+                expected_keys.add("bathy")
+            if self.mask_mode != "static":
+                expected_keys.add("mask")
+            if set(data.files) != expected_keys:
+                raise RuntimeError(
+                    f"Invalid E2E pre-cache file {path}: expected keys "
+                    f"{sorted(expected_keys)}, got {sorted(data.files)}"
+                )
+            spectrum = np.asarray(data["spectrum"])
+            forcing = np.asarray(data["forcing"])
+            self._validate_array(
+                spectrum,
+                "spectrum",
+                np.float32,
+                (*self.target_spec_shape, *spectrum.shape[2:]),
+            )
+            if spectrum.ndim != 4:
+                raise RuntimeError(
+                    f"Invalid E2E pre-cache spectrum shape in {path}: {spectrum.shape}"
+                )
+            self._validate_array(
+                forcing, "forcing", np.float32, (*self.target_spec_shape, 3)
+            )
+            result = {
+                "spectrum": spectrum,
+                "forcing": forcing,
+            }
+            if "bathy" in data:
+                bathy = np.asarray(data["bathy"])
+                self._validate_array(
+                    bathy, "bathy", np.float32, self.target_spec_shape
+                )
+                result["bathy"] = bathy
+            if "mask" in data:
+                mask = np.asarray(data["mask"])
+                self._validate_array(mask, "mask", np.bool_, self.target_spec_shape)
+                result["mask"] = mask
+        return result
+
+    def load_initial_spectrum(self, timestamp) -> torch.Tensor:
+        hourly = self._read_hourly(pd.Timestamp(timestamp))
+        spectrum = np.nan_to_num(hourly["spectrum"], nan=0.0)
+        return torch.from_numpy(spectrum).float().unsqueeze(0)
+
+    def load_step_data(self, timestamp) -> dict:
+        hourly = self._read_hourly(pd.Timestamp(timestamp))
+        spectrum = np.nan_to_num(hourly["spectrum"], nan=0.0)
+        bathy = self.static_bathy if self.bathy_mode == "static" else hourly["bathy"]
+        mask = self.static_mask if self.mask_mode == "static" else hourly["mask"]
+        return {
+            "spec_label": torch.from_numpy(spectrum).float().unsqueeze(0).unsqueeze(0),
+            "forcings": torch.from_numpy(hourly["forcing"]).float().unsqueeze(0).unsqueeze(0),
+            "bathy": torch.from_numpy(bathy).float().unsqueeze(0).unsqueeze(0),
+            "mask": torch.from_numpy(mask).bool().unsqueeze(0).unsqueeze(0).unsqueeze(-1),
+        }
+
+    def close(self) -> None:
+        self.static_bathy = None
+        self.static_mask = None
+
+
+class E2EPrecacheBuilder:
+    """Build a backend-neutral hourly E2E pre-cache from ``StepWiseDataProvider``."""
+
+    def __init__(
+        self,
+        *,
+        spectrum_dir,
+        wave_nc,
+        wind_nc,
+        start_date,
+        end_date,
+        pre_cache_root=None,
+        pre_cache_name=None,
+        force=False,
+        rescale_forcings=False,
+        norm_stats_path=None,
+        validate_samples=3,
+    ):
+        self.spectrum_dir = spectrum_dir
+        self.wave_nc = wave_nc
+        self.wind_nc = wind_nc
+        self.start_date = pd.Timestamp(start_date)
+        self.end_date = pd.Timestamp(end_date)
+        self.pre_cache_root = resolve_e2e_pre_cache_root(pre_cache_root)
+        self.pre_cache_name = pre_cache_name or make_e2e_pre_cache_name(
+            spectrum_dir, wave_nc, wind_nc, self.start_date, self.end_date
+        )
+        self.cache_dir = os.path.join(self.pre_cache_root, self.pre_cache_name)
+        self.force = bool(force)
+        self.rescale_forcings = bool(rescale_forcings)
+        self.norm_stats_path = norm_stats_path
+        self.validate_samples = int(validate_samples)
+
+    @staticmethod
+    def _tensor_array(tensor, dtype):
+        return np.asarray(tensor.detach().cpu().numpy(), dtype=dtype)
+
+    @staticmethod
+    def _write_hourly_npz(path, **arrays):
+        tmp_path = path + ".tmp"
+        with open(tmp_path, "wb") as file:
+            np.savez(file, **arrays)
+        os.replace(tmp_path, path)
+
+    def build(self):
+        if self.end_date < self.start_date:
+            raise ValueError("end_date must be >= start_date")
+        if os.path.exists(self.cache_dir):
+            if not self.force:
+                raise FileExistsError(f"E2E pre-cache already exists: {self.cache_dir}")
+            shutil.rmtree(self.cache_dir)
+
+        os.makedirs(self.pre_cache_root, exist_ok=True)
+        tmp_dir = self.cache_dir + ".building"
+        if os.path.exists(tmp_dir):
+            if not self.force:
+                raise FileExistsError(f"Stale E2E pre-cache build directory exists: {tmp_dir}")
+            shutil.rmtree(tmp_dir)
+        hourly_dir = os.path.join(tmp_dir, "hourly")
+        os.makedirs(hourly_dir, exist_ok=False)
+
+        provider = StepWiseDataProvider(
+            spectrum_root_dir=self.spectrum_dir,
+            wave_nc_path=self.wave_nc,
+            wind_nc_path=self.wind_nc,
+            rescale_forcings=self.rescale_forcings,
+            norm_stats_path=self.norm_stats_path,
+        )
+        times = pd.date_range(start=self.start_date, end=self.end_date, freq="h")
+        first_bathy = None
+        first_mask = None
+        bathy_static = True
+        mask_static = True
+
+        try:
+            for index, timestamp in enumerate(
+                tqdm(times, desc="Building E2E pre-cache", unit="hour")
+            ):
+                step_data = provider.load_step_data(timestamp)
+                spectrum = self._tensor_array(step_data["spec_label"][0, 0], np.float32)
+                forcing = self._tensor_array(step_data["forcings"][0, 0], np.float32)
+                bathy = self._tensor_array(step_data["bathy"][0, 0], np.float32)
+                mask = self._tensor_array(step_data["mask"][0, 0, :, :, 0], bool)
+
+                if index == 0:
+                    first_bathy = np.array(bathy, copy=True)
+                    first_mask = np.array(mask, copy=True)
+                else:
+                    bathy_static = bathy_static and np.array_equal(first_bathy, bathy)
+                    mask_static = mask_static and np.array_equal(first_mask, mask)
+
+                self._write_hourly_npz(
+                    os.path.join(hourly_dir, _hourly_cache_filename(timestamp)),
+                    spectrum=spectrum,
+                    forcing=forcing,
+                )
+
+            if bathy_static:
+                np.save(os.path.join(tmp_dir, "static_bathy.npy"), first_bathy)
+            if mask_static:
+                np.save(os.path.join(tmp_dir, "static_mask.npy"), first_mask)
+
+            if not bathy_static or not mask_static:
+                for timestamp in tqdm(
+                    times, desc="Rewriting time-varying E2E fields", unit="hour"
+                ):
+                    step_data = provider.load_step_data(timestamp)
+                    arrays = {
+                        "spectrum": self._tensor_array(
+                            step_data["spec_label"][0, 0], np.float32
+                        ),
+                        "forcing": self._tensor_array(
+                            step_data["forcings"][0, 0], np.float32
+                        ),
+                    }
+                    if not bathy_static:
+                        arrays["bathy"] = self._tensor_array(
+                            step_data["bathy"][0, 0], np.float32
+                        )
+                    if not mask_static:
+                        arrays["mask"] = self._tensor_array(
+                            step_data["mask"][0, 0, :, :, 0], bool
+                        )
+                    self._write_hourly_npz(
+                        os.path.join(hourly_dir, _hourly_cache_filename(timestamp)),
+                        **arrays,
+                    )
+
+            np.savez(
+                os.path.join(tmp_dir, "coords.npz"),
+                lon=np.asarray(provider.spec_lon, dtype=np.float32),
+                lat=np.asarray(provider.spec_lat, dtype=np.float32),
+            )
+            _write_json(
+                os.path.join(tmp_dir, "manifest.json"),
+                self._make_manifest(provider, times, bathy_static, mask_static),
+            )
+        except Exception:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            raise
+        finally:
+            provider.close()
+
+        if self.validate_samples > 0:
+            try:
+                self.validate_cache(tmp_dir)
+            except Exception:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                raise
+
+        os.rename(tmp_dir, self.cache_dir)
+        return self.cache_dir
+
+    def _make_manifest(self, provider, times, bathy_static, mask_static):
+        norm_stats_path = self.norm_stats_path if self.rescale_forcings else None
+        return {
+            "format_version": E2E_PRECACHE_FORMAT_VERSION,
+            "status": "complete",
+            "cache_name": self.pre_cache_name,
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "coverage": {
+                "start": str(self.start_date),
+                "end": str(self.end_date),
+                "freq": "h",
+                "time_count": int(len(times)),
+            },
+            "sources": _build_e2e_source_manifest(
+                self.spectrum_dir,
+                self.wave_nc,
+                self.wind_nc,
+                norm_stats_path=norm_stats_path,
+            ),
+            "preprocessing": {
+                "rescale_forcings": self.rescale_forcings,
+                "norm_stats_path": _canonical_path(norm_stats_path) if norm_stats_path else None,
+            },
+            "grid": {
+                "lon": np.asarray(provider.spec_lon, dtype=float).tolist(),
+                "lat": np.asarray(provider.spec_lat, dtype=float).tolist(),
+                "shape": [int(value) for value in provider.target_spec_shape],
+            },
+            "arrays": {
+                "hourly_dir": "hourly",
+                "hourly_pattern": "cache_YYYY_MM_DD_HH.npz",
+                "spectrum_key": "spectrum",
+                "forcing_key": "forcing",
+                "bathy_mode": "static" if bathy_static else "time_varying",
+                "mask_mode": "static" if mask_static else "time_varying",
+            },
+        }
+
+    def _sample_times(self):
+        times = list(pd.date_range(start=self.start_date, end=self.end_date, freq="h"))
+        if self.validate_samples <= 0 or not times:
+            return []
+        if len(times) <= self.validate_samples:
+            return times
+        positions = np.linspace(0, len(times) - 1, self.validate_samples, dtype=int)
+        return [times[int(position)] for position in positions]
+
+    def validate_cache(self, cache_dir=None):
+        cache_dir = cache_dir or self.cache_dir
+        raw = StepWiseDataProvider(
+            spectrum_root_dir=self.spectrum_dir,
+            wave_nc_path=self.wave_nc,
+            wind_nc_path=self.wind_nc,
+            rescale_forcings=self.rescale_forcings,
+            norm_stats_path=self.norm_stats_path,
+        )
+        cached = CachedStepWiseDataProvider(
+            cache_dir,
+            spectrum_root_dir=self.spectrum_dir,
+            wave_nc_path=self.wave_nc,
+            wind_nc_path=self.wind_nc,
+            rescale_forcings=self.rescale_forcings,
+            norm_stats_path=self.norm_stats_path,
+        )
+        try:
+            for timestamp in self._sample_times():
+                raw_step = raw.load_step_data(timestamp)
+                cached_step = cached.load_step_data(timestamp)
+                for key in ("spec_label", "forcings", "bathy", "mask"):
+                    if not torch.equal(raw_step[key], cached_step[key]):
+                        raise RuntimeError(
+                            f"Cache validation failed for {timestamp}: {key} differs"
+                        )
+        finally:
+            raw.close()
+            cached.close()
