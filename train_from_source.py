@@ -191,7 +191,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     torch.masked_select(spec_label_for_loss, loss_mask),
                 ).mean()
 
-                swh_loss = torch.tensor(0.0, device=device)
+                swh_loss = torch.tensor(0.0, device=device) 
                 if swh_label is not None and swh_weight > 0:
                     swh_label = swh_label.flip(-1)
                     swh_mask = torch.isfinite(swh_label)
@@ -205,8 +205,15 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                             swh_loss = torch.tensor(0.0, device=device)
                         train_swh_loss_sum += swh_loss.item()
                         train_swh_batches += 1
+                    
+                    sig1 = torch.std(spec_output_for_loss.view(-1,1)).item() #某个batch的spectrum标准差/总体标准差？
+                    sig2 = torch.std(swh_pred.view(-1,1)).item()             #某个batch的swh标准差/总体标准差？
+                    loss = spectrum_loss / sig1**2/2 + swh_loss / sig2**2/2 + np.log(sig1 * sig2)
+                else:
+                    loss = spectrum_loss
 
-                loss = spectrum_loss + swh_weight * swh_loss
+                #loss = spectrum_loss + swh_weight * swh_loss
+                
 
             train_loss_sum += loss.item()
             with profiler.profile("4. Backward Pass"):
@@ -277,7 +284,10 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
 
         epoch_val_loss = val_loss_sum / len(val_loader)
         epoch_val_swh_loss = val_swh_loss_sum / max(val_swh_batches, 1)
-        total_val_loss = epoch_val_loss + swh_weight * epoch_val_swh_loss
+        #total_val_loss = epoch_val_loss + swh_weight * epoch_val_swh_loss
+        sig1 = torch.std(spec_output_rollout_v.view(-1,1)).item() #某个batch的spectrum标准差/总体标准差？
+        sig2 = torch.std(swh_pred_v.view(-1,1)).item()            #某个batch的swh标准差/总体标准差？
+        total_val_loss = epoch_val_loss / sig1**2/2 + epoch_val_swh_loss / sig2**2/2
 
         train_losses.append(epoch_train_loss)
         val_losses.append(epoch_val_loss)
