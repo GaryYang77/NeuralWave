@@ -165,6 +165,10 @@ def _resolve_requested_pre_cache_dir(
     rescale_forcings,
     norm_stats_path,
     require_start_coverage,
+    lon=None,
+    lat=None,
+    target_dx=None,#HSM
+    bathymetry_nc=None,  #hsm
 ):
     ensure_cache = bool(build_pre_cache or force_rebuild_pre_cache)
 
@@ -185,6 +189,10 @@ def _resolve_requested_pre_cache_dir(
                     rescale_forcings=rescale_forcings,
                     norm_stats_path=norm_stats_path if rescale_forcings else None,
                     require_start_coverage=require_start_coverage,
+                    lon=lon,
+                    lat=lat,
+                    target_dx=target_dx,
+                    bathymetry_nc=bathymetry_nc,  #hsm
                 )
             except FileNotFoundError:
                 if not ensure_cache:
@@ -211,6 +219,10 @@ def _resolve_requested_pre_cache_dir(
                     rescale_forcings=rescale_forcings,
                     norm_stats_path=norm_stats_path if rescale_forcings else None,
                     require_start_coverage=require_start_coverage,
+                    lon=lon,
+                    lat=lat,
+                    target_dx=target_dx,
+                    bathymetry_nc=bathymetry_nc,  #hsm
                 )
             except FileNotFoundError:
                 pass
@@ -237,6 +249,10 @@ def _prepare_e2e_provider(
     rescale_forcings,
     norm_stats_path,
     checkpoint_ini_state,
+    lon=None,
+    lat=None,
+    target_dx=None,#HSM
+    bathymetry_nc=None,  #hsm
 ):
     cache_dir = _resolve_requested_pre_cache_dir(
         pre_cache_path=pre_cache_path,
@@ -250,6 +266,10 @@ def _prepare_e2e_provider(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         require_start_coverage=not bool(checkpoint_ini_state),
+        lon=lon,
+        lat=lat,
+        target_dx=target_dx,
+        bathymetry_nc=bathymetry_nc,  #hsm
     )
     should_build = bool(build_pre_cache or force_rebuild_pre_cache) and (
         force_rebuild_pre_cache
@@ -270,6 +290,10 @@ def _prepare_e2e_provider(
             force=force_rebuild_pre_cache,
             rescale_forcings=rescale_forcings,
             norm_stats_path=norm_stats_path if rescale_forcings else None,
+            lon=lon,
+            lat=lat,
+            target_dx=target_dx,
+            bathymetry_nc=bathymetry_nc,  #hsm
         )
         cache_dir = builder.build()
         logger.info("Built E2E pre-cache at %s", cache_dir)
@@ -289,6 +313,10 @@ def _prepare_e2e_provider(
             rescale_forcings=rescale_forcings,
             norm_stats_path=norm_stats_path if rescale_forcings else None,
             validate_sources=not exact_cache_path,
+            lon=lon,
+            lat=lat,
+            target_dx=target_dx,
+            bathymetry_nc_path=bathymetry_nc,  #hsm
         )
         if exact_cache_path:
             logger.info(
@@ -303,6 +331,10 @@ def _prepare_e2e_provider(
         wind_nc_path=wind_nc,
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path if rescale_forcings else None,
+        lon=lon,
+        lat=lat,
+        target_dx=target_dx,
+        bathymetry_nc_path=bathymetry_nc,  #hsm
     )
     return TimedDataProvider(provider), None
 
@@ -1002,6 +1034,10 @@ def run_e2e_inference(
     pre_cache_path: Optional[str] = None,
     build_pre_cache: bool = False,
     force_rebuild_pre_cache: bool = False,
+    lon=None,
+    lat=None,
+    target_dx=None,#HSM
+    bathymetry_nc=None,  #hsm
 ):
     """E2E step-by-step streaming inference main function (multi-threaded pipeline).
 
@@ -1069,6 +1105,10 @@ def run_e2e_inference(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         checkpoint_ini_state=checkpoint_ini_state,
+        lon=lon,
+        lat=lat,
+        target_dx=target_dx,
+        bathymetry_nc=bathymetry_nc,  #hsm
     )
     ds_info = {
         'lon': np.asarray(provider.spec_lon),
@@ -1488,6 +1528,14 @@ Examples:
                         help="Start datetime, e.g. '2023-01-01 00:00:00'")
     parser.add_argument('--end-date', type=str, required=True,
                         help="End datetime, e.g. '2023-12-31 23:00:00'")
+    parser.add_argument('--lon', type=float, nargs=2, default=None,
+                        metavar=('MIN', 'MAX'), help='Optional longitude subset, same as training')
+    parser.add_argument('--lat', type=float, nargs=2, default=None,
+                        metavar=('MAX', 'MIN'), help='Optional latitude subset (max first), same as training')
+    parser.add_argument('--target-dx', type=float, default=None,#HSM
+                        help='Optional dense-grid spacing in degrees (e.g. 0.05). Must match training.')
+    parser.add_argument('--bathymetry-nc', type=str, default=None,  #hsm
+                        help='Optional bathymetry NetCDF with a depth variable. Must match training.')  #hsm
 
     # Model
     parser.add_argument('--model-path', type=str, default=None,
@@ -1588,4 +1636,8 @@ Examples:
         pre_cache_path=args.pre_cache_path,
         build_pre_cache=args.build_pre_cache,
         force_rebuild_pre_cache=args.force_rebuild_pre_cache,
+        lon=tuple(args.lon) if args.lon is not None else None,
+        lat=tuple(args.lat) if args.lat is not None else None,
+        target_dx=args.target_dx,
+        bathymetry_nc=args.bathymetry_nc,  #hsm
     )

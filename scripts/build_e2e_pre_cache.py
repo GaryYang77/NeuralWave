@@ -32,6 +32,9 @@ def _parse_args():
     parser.add_argument("--force", action="store_true")
     parser.add_argument("--validate-samples", type=int, default=3)
     parser.add_argument("--no-validate-cache", action="store_true")
+    parser.add_argument("--lon", type=float, nargs=2, default=None, metavar=("MIN", "MAX"))
+    parser.add_argument("--lat", type=float, nargs=2, default=None, metavar=("MAX", "MIN"))
+    parser.add_argument("--target-dx", type=float, default=None)#HSM
     return parser.parse_args()
 
 
@@ -78,6 +81,9 @@ def main():
         rescale_forcings=args.rescale_forcings,
         norm_stats_path=args.norm_stats_path,
         validate_samples=0 if args.no_validate_cache else args.validate_samples,
+        lon=tuple(args.lon) if args.lon is not None else None,
+        lat=tuple(args.lat) if args.lat is not None else None,
+        target_dx=args.target_dx,
     )
     print(f"E2E pre-cache built: {builder.build()}")
 

@@ -136,16 +136,36 @@ def _manifest_matches_request(
     sources,
     rescale_forcings,
     norm_stats_path,
+    lon=None,
+    lat=None,
+    target_dx=None,#HSM
+    bathymetry_nc=None,  #hsm
 ):
-    preprocessing = manifest.get("preprocessing", {})
-    expected_norm_path = _canonical_path(norm_stats_path) if norm_stats_path else None
     return (
         manifest.get("format_version") == E2E_PRECACHE_FORMAT_VERSION
         and manifest.get("status") == "complete"
         and manifest.get("sources") == sources
-        and bool(preprocessing.get("rescale_forcings")) == bool(rescale_forcings)
-        and preprocessing.get("norm_stats_path") == expected_norm_path
+        and _manifest_preprocessing_matches_request(
+            manifest,
+            rescale_forcings=rescale_forcings,
+            norm_stats_path=norm_stats_path,
+            lon=lon,
+            lat=lat,
+            target_dx=target_dx,
+            bathymetry_nc=bathymetry_nc,  #hsm
+        )
     )
+
+
+def _spatial_precache_payload(lon=None, lat=None, target_dx=None, bathymetry_nc=None):#HSM
+    payload = {
+        "lon": [float(lon[0]), float(lon[1])] if lon is not None else None,
+        "lat": [float(lat[0]), float(lat[1])] if lat is not None else None,
+        "target_dx": float(target_dx) if target_dx is not None else None,
+    }
+    if bathymetry_nc:  #hsm
+        payload["bathymetry_nc"] = _canonical_path(bathymetry_nc)  #hsm
+    return payload
 
 
 def _manifest_preprocessing_matches_request(
@@ -153,12 +173,18 @@ def _manifest_preprocessing_matches_request(
     *,
     rescale_forcings,
     norm_stats_path,
+    lon=None,
+    lat=None,
+    target_dx=None,#HSM
+    bathymetry_nc=None,  #hsm
 ):
     preprocessing = manifest.get("preprocessing", {})
     expected_norm_path = _canonical_path(norm_stats_path) if norm_stats_path else None
     return (
         bool(preprocessing.get("rescale_forcings")) == bool(rescale_forcings)
         and preprocessing.get("norm_stats_path") == expected_norm_path
+        and preprocessing.get("spatial", _spatial_precache_payload())
+        == _spatial_precache_payload(lon, lat, target_dx, bathymetry_nc)  #hsm
     )
 
 
@@ -173,6 +199,10 @@ def find_e2e_pre_cache_dir(
     rescale_forcings=False,
     norm_stats_path=None,
     require_start_coverage=True,
+    lon=None,
+    lat=None,
+    target_dx=None,#HSM
+    bathymetry_nc=None,  #hsm
 ):
     root = resolve_e2e_pre_cache_root(pre_cache_root)
     if not os.path.isdir(root):
@@ -199,6 +229,10 @@ def find_e2e_pre_cache_dir(
                 sources=sources,
                 rescale_forcings=rescale_forcings,
                 norm_stats_path=norm_stats_path if rescale_forcings else None,
+                lon=lon,
+                lat=lat,
+                target_dx=target_dx,
+                bathymetry_nc=bathymetry_nc,  #hsm
             ):
                 continue
             coverage = manifest.get("coverage", {})
@@ -220,6 +254,7 @@ def find_e2e_pre_cache_dir(
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     return candidates[0][2]
 
+
 class WaveSequenceDataset(Dataset):
     def __init__(self,
                  spectrum_root_dir,       # 谱数据根目录（可为 GRIB 月度结构或 NC 日/小时结构）
@@ -232,7 +267,10 @@ class WaveSequenceDataset(Dataset):
                  lon=None, lat=None,      # 经纬度, by LWF
                  rescale_forcings=False,
                  norm_stats_path=None,
-                 sparse_mask_path=None):
+                 sparse_mask_path=None,
+                 bathymetry_nc_path=None, # 0.05° 水深数据 #hsm
+                 buoy_nc_path=None,  #shc
+                 target_dx=None):#HSM
 
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
@@ -241,17 +279,37 @@ class WaveSequenceDataset(Dataset):
         self.lead_time = lead_time
         self.rescale_forcings = rescale_forcings
         self.sparse_mask_path = sparse_mask_path
+        self.target_dx = float(target_dx) if target_dx is not None else None#HSM
+        self.target_lon = None
+        self.target_lat = None
 
         # 1. 打开原始 ERA5 文件 (Lazy Loading)
         # 对应 process_source_data: wave_ds = nc.Dataset(wave_ncdata), wind_ds = ...
         self.ds_wave = xr.open_dataset(wave_nc_path)
         self.ds_wind = xr.open_dataset(wind_nc_path)
         self.altimetry_nc_path = altimetry_nc_path
+        self.bathymetry_nc_path = bathymetry_nc_path  #hsm
+        self.buoy_nc_path = buoy_nc_path  #shc
         self.ds_alt = xr.open_dataset(altimetry_nc_path) if altimetry_nc_path else None
+        self.ds_bathy = xr.open_dataset(bathymetry_nc_path) if bathymetry_nc_path else None  #hsm
+        self.ds_buoy = xr.open_dataset(buoy_nc_path) if buoy_nc_path else None  #shc
         self._spatial_subset = lon is not None and lat is not None
         if self._spatial_subset:
             self.lon = slice(lon[0], lon[1])
-            self.lat = slice(lat[0], lat[1])
+            self.lat = slice(lat[0], lat[1]) #Max-> Min
+            # 可选：插值到规则加密网格（如 0.05°）
+            if self.target_dx is not None:#HSM
+                dx = self.target_dx
+                self.target_lon = np.linspace(lon[0], lon[1], int((lon[1] - lon[0]) / dx + 1))
+                self.target_lat = np.linspace(lat[0], lat[1], int((lat[0] - lat[1]) / dx + 1)) #Max->Min, by LWF&HSM
+                print(
+                    f"Dataset: Densifying onto regular {dx}° grid "
+                    f"({len(self.target_lon)} lon x {len(self.target_lat)} lat)"
+                )
+        if self.ds_bathy is not None and self.target_lon is None:  #shc
+            raise ValueError("bathymetry_nc_path requires lon, lat and target_dx to define the target grid")  #shc
+        if self.ds_bathy is not None and "depth" not in self.ds_bathy:  #shc
+            raise KeyError("bathymetry_nc_path must contain a 'depth' variable")  #shc
         # 2. 建立谱目录索引（自动识别 GRIB 或 NC 结构）
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
 
@@ -461,6 +519,10 @@ class WaveSequenceDataset(Dataset):
         # Expose aligned coords for downstream (e.g., training env setup)
         self.spec_lon = self.spec_lon_aligned
         self.spec_lat = self.spec_lat_aligned
+        if self.target_lon is not None:#HSM
+            self.spec_lon = np.asarray(self.target_lon)
+            self.spec_lat = np.asarray(self.target_lat)
+            self.target_spec_shape = (len(self.spec_lon), len(self.spec_lat))
 
         # --- D. 生成切片 ---
 
@@ -543,14 +605,24 @@ class WaveSequenceDataset(Dataset):
                             if 'latitude' in ds.coords: ds = ds.rename({'latitude': 'lat'})
                             ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
                             slice_data = ds_crop.sel(time=ts, method='nearest')
-                            frame_val = 10 ** slice_data['d2fd'].values
+                            if self.target_lon is not None:#HSM
+                                slice_data = 10.0 ** slice_data['d2fd']
+                                slice_data = slice_data.interp(lon=self.target_lon, lat=self.target_lat, method="linear")
+                                frame_val = slice_data.values
+                            else:
+                                frame_val = 10 ** slice_data['d2fd'].values
                     else:
                         with xr.open_dataset(path) as ds:
                             if 'longitude' in ds.coords: ds = ds.rename({'longitude': 'lon'})
                             if 'latitude' in ds.coords: ds = ds.rename({'latitude': 'lat'})
                             ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
                             # 单小时 nc 文件不含 time 维，直接取值
-                            frame_val = 10 ** ds_crop['d2fd'].values
+                            if self.target_lon is not None:#HSM
+                                slice_data = 10.0 ** ds_crop['d2fd']
+                                slice_data = slice_data.interp(lon=self.target_lon, lat=self.target_lat, method="linear")
+                                frame_val = slice_data.values
+                            else:
+                                frame_val = 10 ** ds_crop['d2fd'].values
                 except:
                     pass
 
@@ -577,12 +649,23 @@ class WaveSequenceDataset(Dataset):
 
         # A. 读取 Wave (0.5deg) -> Bathy
         # 使用动态的 time_var (也就是 'time')
-        wave_subset = self.ds_wave['wmb'].sel(
-            **{time_var: slice(start_time, end_time)}, # 动态参数解包
-            longitude=self.w_lon_slice,
-            latitude=self.w_lat_slice
-        )
-        bathy_raw = wave_subset.values
+        if self.ds_bathy is not None:  #shc
+            bathy_lon_name = "longitude" if "longitude" in self.ds_bathy.coords else "lon"  #hsm
+            bathy_lat_name = "latitude" if "latitude" in self.ds_bathy.coords else "lat"  #hsm
+            bathy_2d = self.ds_bathy["depth"].sel(  #hsm
+                **{bathy_lon_name: self.target_lon, bathy_lat_name: self.target_lat},  #shc
+                method="nearest", tolerance=0.0250001,  #hsm
+            ).transpose(bathy_lat_name, bathy_lon_name).values  #hsm
+            bathy_raw = np.broadcast_to(bathy_2d, (self.lead_time,) + bathy_2d.shape).copy()  #hsm
+        else:
+            wave_subset = self.ds_wave['wmb'].sel(
+                **{time_var: slice(start_time, end_time)}, # 动态参数解包
+                longitude=self.w_lon_slice,
+                latitude=self.w_lat_slice
+            )
+            if self.target_lon is not None:#HSM
+                wave_subset = wave_subset.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
+            bathy_raw = wave_subset.values
 
         # B. 读取 Wind (0.25deg)
         # 风场文件大概率也是 'time'，这里同样使用 time_var
@@ -596,6 +679,9 @@ class WaveSequenceDataset(Dataset):
             longitude=self.u_lon_slice,
             latitude=self.u_lat_slice
         )
+        if self.target_lon is not None:#HSM
+            wind_subset_u = wind_subset_u.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
+            wind_subset_v = wind_subset_v.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
         u_raw = wind_subset_u.values # [Time, Lat, Lon] (0.25deg)
         v_raw = wind_subset_v.values
 
@@ -607,8 +693,13 @@ class WaveSequenceDataset(Dataset):
         # 由于我们通过 .sel 切出的范围是基于地理坐标的，
         # 如果切片起始点对齐，那么 0::2 就是正确的。
         # 维度通常是 [Time, Lat, Lon]
-        u_down = u_raw[:, ::2, ::2]
-        v_down = v_raw[:, ::2, ::2]
+        # 加密网格上 wave/wind 已插到同一分辨率，不再做 0.25→0.5 抽点
+        if self.target_lon is not None:#HSM
+            u_down = u_raw
+            v_down = v_raw
+        else:
+            u_down = u_raw[:, ::2, ::2]
+            v_down = v_raw[:, ::2, ::2]
 
         # 2. 检查维度一致性 (由于切片边界可能导致 shape 差 1)
         # 强行对齐到 bathy 的形状
@@ -629,7 +720,10 @@ class WaveSequenceDataset(Dataset):
         # "self.mask = (mask_wmb | mask_wind)"
         mask_wmb = np.isnan(bathy_trans)
         mask_wind = np.isnan(u_trans)
-        mask_invalid = (mask_wmb | mask_wind) # 1 = Invalid/Land
+        if self.ds_bathy is not None:  #shc
+            mask_invalid = mask_wmb  # 0.05° 海陆掩膜由水深有效值推导 #hsm
+        else:
+            mask_invalid = (mask_wmb | mask_wind) # 1 = Invalid/Land
 
         # "self.bathymetry[self.mask] = 0"
         bathy_final = bathy_trans.copy()
@@ -717,6 +811,27 @@ class WaveSequenceDataset(Dataset):
                 zoom = (1, target_shape[0] / swh_label.shape[1], target_shape[1] / swh_label.shape[2])
                 swh_label = scipy.ndimage.zoom(swh_label, zoom, order=0)
 
+        buoy_swh = None  #shc
+        buoy_mask = None  #shc
+        if self.ds_buoy is not None:  #shc
+            buoy_lon_name = "longitude" if "longitude" in self.ds_buoy.coords else "lon"  #shc
+            buoy_lat_name = "latitude" if "latitude" in self.ds_buoy.coords else "lat"  #shc
+            buoy_time_name = "time" if "time" in self.ds_buoy.coords else "valid_time"  #shc
+            buoy_times = pd.DatetimeIndex(ts_slice) + pd.DateOffset(years=3)  #shc!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+            buoy_lons = np.mod(np.asarray(self.spec_lon), 360.0)  #shc
+            buoy_lats = np.asarray(self.spec_lat)  #shc
+            buoy_indexers = {  #shc
+                buoy_time_name: buoy_times,  #shc
+                buoy_lon_name: buoy_lons,  #shc
+                buoy_lat_name: buoy_lats,  #shc
+            }  #shc
+            buoy_swh = self.ds_buoy["swh"].reindex(  #shc
+                buoy_indexers  #shc
+            ).transpose(buoy_time_name, buoy_lon_name, buoy_lat_name).values  #shc
+            buoy_mask = self.ds_buoy["buoy_mask"].reindex(  #shc
+                buoy_indexers, fill_value=0  #shc
+            ).transpose(buoy_time_name, buoy_lon_name, buoy_lat_name).values.astype(bool)  #shc
+
         result = (
             torch.from_numpy(spec_input).float(),
             torch.from_numpy(forcings).float(),
@@ -725,6 +840,8 @@ class WaveSequenceDataset(Dataset):
         )
         if swh_label is not None:
             result += (torch.from_numpy(swh_label).float(),)
+        if buoy_swh is not None and buoy_mask is not None:  #shc
+            result += (torch.from_numpy(buoy_swh).float(), torch.from_numpy(buoy_mask).bool())  #shc
         result += (
             torch.from_numpy(mask_final).bool(),
             torch.from_numpy(s_mask).bool(),
@@ -753,6 +870,9 @@ class WaveInferDataset(Dataset):
         lon=None,
         lat=None,
         altimetry_nc_path=None,
+        bathymetry_nc_path=None,  #hsm
+        buoy_nc_path=None,  #shc
+        target_dx=None,#HSM
     ):
         super().__init__()
         self.spectrum_root_dir = spectrum_root_dir
@@ -762,15 +882,29 @@ class WaveInferDataset(Dataset):
         self.rescale_forcings = rescale_forcings
         self.sparse_mask_path = sparse_mask_path
         self.altimetry_nc_path = altimetry_nc_path
+        self.bathymetry_nc_path = bathymetry_nc_path  #hsm
+        self.buoy_nc_path = buoy_nc_path  #shc
+        self.target_dx = float(target_dx) if target_dx is not None else None#HSM
+        self.target_lon = None
+        self.target_lat = None
 
         self._spatial_subset = lon is not None and lat is not None
         if self._spatial_subset:
             self.lon = slice(lon[0], lon[1])
             self.lat = slice(lat[0], lat[1])
+            if self.target_dx is not None:#HSM
+                dx = self.target_dx
+                self.target_lon = np.linspace(lon[0], lon[1], int((lon[1] - lon[0]) / dx + 1))
+                self.target_lat = np.linspace(lat[0], lat[1], int((lat[0] - lat[1]) / dx + 1)) #Max->Min, by LWF&HSM
+        if bathymetry_nc_path and self.target_lon is None:  #shc
+            raise ValueError("bathymetry_nc_path requires lon, lat and target_dx to define the target grid")  #shc
 
         # Lazy load ERA5 sources
         self.ds_wave = xr.open_dataset(wave_nc_path)
         self.ds_wind = xr.open_dataset(wind_nc_path)
+        self.ds_bathy = xr.open_dataset(bathymetry_nc_path) if bathymetry_nc_path else None  #hsm
+        if self.ds_bathy is not None and "depth" not in self.ds_bathy:  #shc
+            raise KeyError("bathymetry_nc_path must contain a 'depth' variable")  #shc
 
         # Build spectrum dir map (auto-detect GRIB or NC)
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
@@ -792,6 +926,7 @@ class WaveInferDataset(Dataset):
         self.ds_alt = None
         if self.altimetry_nc_path:
             self.ds_alt = xr.open_dataset(self.altimetry_nc_path)
+        self.ds_buoy = xr.open_dataset(buoy_nc_path) if buoy_nc_path else None  #shc
 
     def _detect_and_build_spec_map(self):
         root = self.spectrum_root_dir
@@ -915,6 +1050,10 @@ class WaveInferDataset(Dataset):
         self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
         self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
         self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+        if self.target_lon is not None:#HSM
+            self.spec_lon = np.asarray(self.target_lon)
+            self.spec_lat = np.asarray(self.target_lat)
+            self.target_spec_shape = (len(self.spec_lon), len(self.spec_lat))
 
     def _align_spatial_grids_with_subset(self, raw_lat, raw_lon):
         """Match WaveSequenceDataset: user lon/lat slices + ERA5/spectrum overlap + aligned spec_lon/spec_lat."""
@@ -1007,6 +1146,10 @@ class WaveInferDataset(Dataset):
         self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
         self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
         self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+        if self.target_lon is not None:#HSM
+            self.spec_lon = np.asarray(self.target_lon)
+            self.spec_lat = np.asarray(self.target_lat)
+            self.target_spec_shape = (len(self.spec_lon), len(self.spec_lat))
 
     def _make_slice(self, coords, vmin, vmax):
         if coords.size >= 2 and coords[1] < coords[0]:
@@ -1064,7 +1207,12 @@ class WaveInferDataset(Dataset):
                                 ds = ds.rename({'latitude': 'lat'})
                             ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
                             slice_data = ds_crop.sel(time=ts, method='nearest')
-                            frame_val = 10 ** slice_data['d2fd'].values
+                            if self.target_lon is not None:#HSM
+                                slice_data = 10.0 ** slice_data['d2fd']
+                                slice_data = slice_data.interp(lon=self.target_lon, lat=self.target_lat, method="linear")
+                                frame_val = slice_data.values
+                            else:
+                                frame_val = 10 ** slice_data['d2fd'].values
                     else:
                         with xr.open_dataset(path) as ds:
                             if 'longitude' in ds.coords:
@@ -1072,7 +1220,12 @@ class WaveInferDataset(Dataset):
                             if 'latitude' in ds.coords:
                                 ds = ds.rename({'latitude': 'lat'})
                             ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
-                            frame_val = 10 ** ds_crop['d2fd'].values
+                            if self.target_lon is not None:#HSM
+                                slice_data = 10.0 ** ds_crop['d2fd']
+                                slice_data = slice_data.interp(lon=self.target_lon, lat=self.target_lat, method="linear")
+                                frame_val = slice_data.values
+                            else:
+                                frame_val = 10 ** ds_crop['d2fd'].values
                 except Exception as e:
                     raise RuntimeError(f"Error reading spectrum data for {ts} from {path}: {e}")
             if frame_val is None:
@@ -1088,12 +1241,23 @@ class WaveInferDataset(Dataset):
         start_time = self.time_index[global_idx]
         end_time = self.time_index[global_idx + self.lead_time - 1]
         time_var = 'time' if 'time' in self.ds_wave.coords else 'valid_time'
-        wave_subset = self.ds_wave['wmb'].sel(
-            **{time_var: slice(start_time, end_time)},
-            longitude=self.w_lon_slice,
-            latitude=self.w_lat_slice,
-        )
-        bathy_raw = wave_subset.values
+        if self.ds_bathy is not None:  #shc
+            bathy_lon_name = "longitude" if "longitude" in self.ds_bathy.coords else "lon"  #hsm
+            bathy_lat_name = "latitude" if "latitude" in self.ds_bathy.coords else "lat"  #hsm
+            bathy_2d = self.ds_bathy["depth"].sel(  #hsm
+                **{bathy_lon_name: self.target_lon, bathy_lat_name: self.target_lat},  #shc
+                method="nearest", tolerance=0.0250001,  #hsm
+            ).transpose(bathy_lat_name, bathy_lon_name).values  #hsm
+            bathy_raw = np.broadcast_to(bathy_2d, (self.lead_time,) + bathy_2d.shape).copy()  #hsm
+        else:
+            wave_subset = self.ds_wave['wmb'].sel(
+                **{time_var: slice(start_time, end_time)},
+                longitude=self.w_lon_slice,
+                latitude=self.w_lat_slice,
+            )
+            if self.target_lon is not None:#HSM
+                wave_subset = wave_subset.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
+            bathy_raw = wave_subset.values
         wind_subset_u = self.ds_wind['u10'].sel(
             **{time_var: slice(start_time, end_time)},
             longitude=self.u_lon_slice,
@@ -1104,12 +1268,19 @@ class WaveInferDataset(Dataset):
             longitude=self.u_lon_slice,
             latitude=self.u_lat_slice,
         )
+        if self.target_lon is not None:#HSM
+            wind_subset_u = wind_subset_u.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
+            wind_subset_v = wind_subset_v.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
         u_raw = wind_subset_u.values
         v_raw = wind_subset_v.values
 
-        # Downsample wind to 0.5 deg grid and align
-        u_down = u_raw[:, ::2, ::2]
-        v_down = v_raw[:, ::2, ::2]
+        # Downsample wind to 0.5 deg grid and align (skipped on dense target grid)
+        if self.target_lon is not None:#HSM
+            u_down = u_raw
+            v_down = v_raw
+        else:
+            u_down = u_raw[:, ::2, ::2]
+            v_down = v_raw[:, ::2, ::2]
         t_dim, lat_dim, lon_dim = bathy_raw.shape
         u_down = u_down[:, :lat_dim, :lon_dim]
         v_down = v_down[:, :lat_dim, :lon_dim]
@@ -1120,7 +1291,10 @@ class WaveInferDataset(Dataset):
         # Mask invalid and fill
         mask_wmb = np.isnan(bathy_trans)
         mask_wind = np.isnan(u_trans)
-        mask_invalid = (mask_wmb | mask_wind)
+        if self.ds_bathy is not None:  #shc
+            mask_invalid = mask_wmb  # 0.05° 海陆掩膜由水深有效值推导 #hsm
+        else:
+            mask_invalid = (mask_wmb | mask_wind)
         bathy_final = bathy_trans.copy()
         u_final = u_trans.copy()
         v_final = v_trans.copy()
@@ -1193,6 +1367,27 @@ class WaveInferDataset(Dataset):
                 zoom = (1, target_shape[0] / swh_alt.shape[1], target_shape[1] / swh_alt.shape[2])
                 swh_alt = scipy.ndimage.zoom(swh_alt, zoom, order=0)
 
+        buoy_swh = None  #shc
+        buoy_mask = None  #shc
+        if self.ds_buoy is not None:  #shc
+            buoy_lon_name = "longitude" if "longitude" in self.ds_buoy.coords else "lon"  #shc
+            buoy_lat_name = "latitude" if "latitude" in self.ds_buoy.coords else "lat"  #shc
+            buoy_time_name = "time" if "time" in self.ds_buoy.coords else "valid_time"  #shc
+            buoy_times = pd.DatetimeIndex(ts_slice) + pd.DateOffset(years=3)  #shc
+            buoy_lons = np.mod(np.asarray(self.spec_lon), 360.0)  #shc
+            buoy_lats = np.asarray(self.spec_lat)  #shc
+            buoy_indexers = {  #shc
+                buoy_time_name: buoy_times,  #shc
+                buoy_lon_name: buoy_lons,  #shc
+                buoy_lat_name: buoy_lats,  #shc
+            }  #shc
+            buoy_swh = self.ds_buoy["swh"].reindex(  #shc
+                buoy_indexers  #shc
+            ).transpose(buoy_time_name, buoy_lon_name, buoy_lat_name).values  #shc
+            buoy_mask = self.ds_buoy["buoy_mask"].reindex(  #shc
+                buoy_indexers, fill_value=0  #shc
+            ).transpose(buoy_time_name, buoy_lon_name, buoy_lat_name).values.astype(bool)  #shc
+
         core = (
             torch.from_numpy(np.nan_to_num(spec_input)).float(),
             torch.from_numpy(forcings[0:self.lead_time]).float(),
@@ -1201,6 +1396,8 @@ class WaveInferDataset(Dataset):
         )
         if swh_alt is not None:
             core += (torch.from_numpy(swh_alt).float(),)
+        if buoy_swh is not None and buoy_mask is not None:  #shc
+            core += (torch.from_numpy(buoy_swh).float(), torch.from_numpy(buoy_mask).bool())  #shc
         core += (
             torch.from_numpy(mask_final).bool(),
             torch.from_numpy(s_mask).bool(),
@@ -1230,6 +1427,7 @@ class MultiRegionWaveSequenceDataset(Dataset):
         norm_stats_path: str | None = None,
         sparse_mask_path: str | None = None,
         region_order: list[str] | None = None,
+        target_dx=None,#HSM
     ) -> None:
         super().__init__()
         if not spectrum_root_dirs:
@@ -1254,6 +1452,7 @@ class MultiRegionWaveSequenceDataset(Dataset):
                 rescale_forcings=rescale_forcings,
                 norm_stats_path=norm_stats_path,
                 sparse_mask_path=sparse_mask_path,
+                target_dx=target_dx,
             )
             self.datasets[name] = ds
             self.region_lon_map[name] = np.asarray(ds.spec_lon)
@@ -1323,13 +1522,34 @@ class StepWiseDataProvider:
         wind_nc_path: str,
         rescale_forcings: bool = False,
         norm_stats_path: str | None = None,
+        lon=None,
+        lat=None,
+        target_dx=None,#HSM
+        bathymetry_nc_path=None,  #hsm
     ):
         self.spectrum_root_dir = spectrum_root_dir
         self.rescale_forcings = rescale_forcings
+        self.bathymetry_nc_path = bathymetry_nc_path  #hsm
+        self.target_dx = float(target_dx) if target_dx is not None else None#HSM
+        self.target_lon = None
+        self.target_lat = None
+        self._spatial_subset = lon is not None and lat is not None
+        if self._spatial_subset:
+            self.lon = slice(lon[0], lon[1])
+            self.lat = slice(lat[0], lat[1])
+            if self.target_dx is not None:#HSM
+                dx = self.target_dx
+                self.target_lon = np.linspace(lon[0], lon[1], int((lon[1] - lon[0]) / dx + 1))
+                self.target_lat = np.linspace(lat[1], lat[0], int((lat[0] - lat[1]) / dx + 1))
+        if bathymetry_nc_path and self.target_lon is None:  #shc
+            raise ValueError("bathymetry_nc_path requires lon, lat and target_dx to define the target grid")  #shc
 
         # Lazy-open ERA5 sources
         self.ds_wave = xr.open_dataset(wave_nc_path)
         self.ds_wind = xr.open_dataset(wind_nc_path)
+        self.ds_bathy = xr.open_dataset(bathymetry_nc_path) if bathymetry_nc_path else None  #hsm
+        if self.ds_bathy is not None and "depth" not in self.ds_bathy:  #shc
+            raise KeyError("bathymetry_nc_path must contain a 'depth' variable")  #shc
 
         # Build spectrum dir map (auto-detect GRIB / NC)
         self.spec_mode, self.grib_dir_map, self.nc_year_dirs = self._detect_and_build_spec_map()
@@ -1423,6 +1643,8 @@ class StepWiseDataProvider:
                     ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords:
                     ds_spec = ds_spec.rename({'latitude': 'lat'})
+                if self._spatial_subset:
+                    ds_spec = ds_spec.sel(lon=self.lon, lat=self.lat)
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
@@ -1444,6 +1666,8 @@ class StepWiseDataProvider:
                     ds_spec = ds_spec.rename({'longitude': 'lon'})
                 if 'latitude' in ds_spec.coords:
                     ds_spec = ds_spec.rename({'latitude': 'lat'})
+                if self._spatial_subset:
+                    ds_spec = ds_spec.sel(lon=self.lon, lat=self.lat)
                 s_lon = ds_spec['lon'].values
                 s_lat = ds_spec['lat'].values
                 self.target_spec_shape = (len(s_lon), len(s_lat))
@@ -1473,6 +1697,10 @@ class StepWiseDataProvider:
         self.w_lat_slice = self._make_slice(raw_lat, lat_min, lat_max)
         self.u_lon_slice = self._make_slice(self.ds_wind['longitude'].values, lon_min, lon_max)
         self.u_lat_slice = self._make_slice(self.ds_wind['latitude'].values, lat_min, lat_max)
+        if self.target_lon is not None:#HSM
+            self.spec_lon = np.asarray(self.target_lon)
+            self.spec_lat = np.asarray(self.target_lat)
+            self.target_spec_shape = (len(self.spec_lon), len(self.spec_lat))
 
     def _make_slice(self, coords, vmin, vmax):
         if coords.size >= 2 and coords[1] < coords[0]:
@@ -1533,7 +1761,12 @@ class StepWiseDataProvider:
                             ds = ds.rename({'latitude': 'lat'})
                         ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
                         slice_data = ds_crop.sel(time=timestamp, method='nearest')
-                        frame_val = 10 ** slice_data['d2fd'].values
+                        if self.target_lon is not None:#HSM
+                            slice_data = 10.0 ** slice_data['d2fd']
+                            slice_data = slice_data.interp(lon=self.target_lon, lat=self.target_lat, method="linear")
+                            frame_val = slice_data.values
+                        else:
+                            frame_val = 10 ** slice_data['d2fd'].values
                 else:
                     with xr.open_dataset(path) as ds:
                         if 'longitude' in ds.coords:
@@ -1541,7 +1774,12 @@ class StepWiseDataProvider:
                         if 'latitude' in ds.coords:
                             ds = ds.rename({'latitude': 'lat'})
                         ds_crop = ds.sel(lon=self.s_lon_slice, lat=self.s_lat_slice)
-                        frame_val = 10 ** ds_crop['d2fd'].values
+                        if self.target_lon is not None:#HSM
+                            slice_data = 10.0 ** ds_crop['d2fd']
+                            slice_data = slice_data.interp(lon=self.target_lon, lat=self.target_lat, method="linear")
+                            frame_val = slice_data.values
+                        else:
+                            frame_val = 10 ** ds_crop['d2fd'].values
             except Exception:
                 pass
         if frame_val is None:
@@ -1574,31 +1812,50 @@ class StepWiseDataProvider:
         ts = pd.Timestamp(timestamp)
 
         # Wave (0.5 deg) — bathymetry
-        wave_subset = self.ds_wave['wmb'].sel(
-            **{self._time_var: ts},
-            longitude=self.w_lon_slice,
-            latitude=self.w_lat_slice,
-            # method='nearest',
-        )
-        bathy_raw = wave_subset.values  # [Lat, Lon]
+        if self.ds_bathy is not None:  #shc
+            bathy_lon_name = "longitude" if "longitude" in self.ds_bathy.coords else "lon"  #hsm
+            bathy_lat_name = "latitude" if "latitude" in self.ds_bathy.coords else "lat"  #hsm
+            bathy_raw = self.ds_bathy["depth"].sel(  #hsm
+                **{bathy_lon_name: self.target_lon, bathy_lat_name: self.target_lat},  #shc
+                method="nearest", tolerance=0.0250001,  #hsm
+            ).transpose(bathy_lat_name, bathy_lon_name).values  #hsm
+        else:
+            wave_subset = self.ds_wave['wmb'].sel(
+                **{self._time_var: ts},
+                longitude=self.w_lon_slice,
+                latitude=self.w_lat_slice,
+                # method='nearest',
+            )
+            if self.target_lon is not None:#HSM
+                wave_subset = wave_subset.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
+            bathy_raw = wave_subset.values  # [Lat, Lon]
 
         # Wind (0.25 deg)
-        u_raw = self.ds_wind['u10'].sel(
+        u_da = self.ds_wind['u10'].sel(
             **{self._time_var: ts},
             longitude=self.u_lon_slice,
             latitude=self.u_lat_slice,
             # method='nearest',
-        ).values  # [Lat, Lon]
-        v_raw = self.ds_wind['v10'].sel(
+        )
+        v_da = self.ds_wind['v10'].sel(
             **{self._time_var: ts},
             longitude=self.u_lon_slice,
             latitude=self.u_lat_slice,
             # method='nearest',
-        ).values
+        )
+        if self.target_lon is not None:#HSM
+            u_da = u_da.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
+            v_da = v_da.interp(longitude=self.target_lon, latitude=self.target_lat, method="linear")
+        u_raw = u_da.values  # [Lat, Lon]
+        v_raw = v_da.values
 
-        # Downsample wind 0.25→0.5 deg
-        u_down = u_raw[::2, ::2]
-        v_down = v_raw[::2, ::2]
+        # Downsample wind 0.25→0.5 deg (skipped on dense target grid)
+        if self.target_lon is not None:#HSM
+            u_down = u_raw
+            v_down = v_raw
+        else:
+            u_down = u_raw[::2, ::2]
+            v_down = v_raw[::2, ::2]
         lat_dim, lon_dim = bathy_raw.shape
         u_down = u_down[:lat_dim, :lon_dim]
         v_down = v_down[:lat_dim, :lon_dim]
@@ -1609,7 +1866,10 @@ class StepWiseDataProvider:
         v_trans = v_down.T
 
         # Mask & NaN fill
-        mask_invalid = np.isnan(bathy_trans) | np.isnan(u_trans)
+        if self.ds_bathy is not None:  #shc
+            mask_invalid = np.isnan(bathy_trans)  # 0.05° 海陆掩膜由水深有效值推导 #hsm
+        else:
+            mask_invalid = np.isnan(bathy_trans) | np.isnan(u_trans)
         bathy_final = bathy_trans.copy(); bathy_final[mask_invalid] = 0
         u_final = u_trans.copy();         u_final[mask_invalid] = 0
         v_final = v_trans.copy();         v_final[mask_invalid] = 0
@@ -1704,6 +1964,9 @@ class StepWiseDataProvider:
         if getattr(self, "ds_wind", None) is not None:
             self.ds_wind.close()
             self.ds_wind = None
+        if getattr(self, "ds_bathy", None) is not None:  #hsm
+            self.ds_bathy.close()  #hsm
+            self.ds_bathy = None  #hsm
 
 
 class CachedStepWiseDataProvider:
@@ -1721,6 +1984,10 @@ class CachedStepWiseDataProvider:
         rescale_forcings=False,
         norm_stats_path=None,
         validate_sources=True,
+        lon=None,
+        lat=None,
+        target_dx=None,#HSM
+        bathymetry_nc_path=None,  #hsm
     ):
         self.cache_dir = _canonical_path(cache_dir)
         self.hourly_dir = os.path.join(self.cache_dir, "hourly")
@@ -1744,6 +2011,10 @@ class CachedStepWiseDataProvider:
             self.manifest,
             rescale_forcings=rescale_forcings,
             norm_stats_path=norm_stats_path if rescale_forcings else None,
+            lon=lon,
+            lat=lat,
+            target_dx=target_dx,
+            bathymetry_nc=bathymetry_nc_path,  #hsm
         ):
             raise RuntimeError(
                 "E2E pre-cache preprocessing mismatch. "
@@ -1927,12 +2198,20 @@ class E2EPrecacheBuilder:
         rescale_forcings=False,
         norm_stats_path=None,
         validate_samples=3,
+        lon=None,
+        lat=None,
+        target_dx=None,#HSM
+        bathymetry_nc=None,  #hsm
     ):
         self.spectrum_dir = spectrum_dir
         self.wave_nc = wave_nc
         self.wind_nc = wind_nc
         self.start_date = pd.Timestamp(start_date)
         self.end_date = pd.Timestamp(end_date)
+        self.lon = lon
+        self.lat = lat
+        self.target_dx = target_dx#HSM
+        self.bathymetry_nc = bathymetry_nc  #hsm
         self.pre_cache_root = resolve_e2e_pre_cache_root(pre_cache_root)
         self.pre_cache_name = pre_cache_name or make_e2e_pre_cache_name(
             spectrum_dir, wave_nc, wind_nc, self.start_date, self.end_date
@@ -1977,6 +2256,10 @@ class E2EPrecacheBuilder:
             wind_nc_path=self.wind_nc,
             rescale_forcings=self.rescale_forcings,
             norm_stats_path=self.norm_stats_path,
+            lon=self.lon,
+            lat=self.lat,
+            target_dx=self.target_dx,
+            bathymetry_nc_path=self.bathymetry_nc,  #hsm
         )
         times = pd.date_range(start=self.start_date, end=self.end_date, freq="h")
         first_bathy = None
@@ -2085,6 +2368,7 @@ class E2EPrecacheBuilder:
             "preprocessing": {
                 "rescale_forcings": self.rescale_forcings,
                 "norm_stats_path": _canonical_path(norm_stats_path) if norm_stats_path else None,
+                "spatial": _spatial_precache_payload(self.lon, self.lat, self.target_dx, self.bathymetry_nc),  #hsm
             },
             "grid": {
                 "lon": np.asarray(provider.spec_lon, dtype=float).tolist(),
@@ -2118,6 +2402,10 @@ class E2EPrecacheBuilder:
             wind_nc_path=self.wind_nc,
             rescale_forcings=self.rescale_forcings,
             norm_stats_path=self.norm_stats_path,
+            lon=self.lon,
+            lat=self.lat,
+            target_dx=self.target_dx,
+            bathymetry_nc_path=self.bathymetry_nc,  #hsm
         )
         cached = CachedStepWiseDataProvider(
             cache_dir,
@@ -2126,6 +2414,10 @@ class E2EPrecacheBuilder:
             wind_nc_path=self.wind_nc,
             rescale_forcings=self.rescale_forcings,
             norm_stats_path=self.norm_stats_path,
+            lon=self.lon,
+            lat=self.lat,
+            target_dx=self.target_dx,
+            bathymetry_nc_path=self.bathymetry_nc,  #hsm
         )
         try:
             for timestamp in self._sample_times():
@@ -2139,3 +2431,75 @@ class E2EPrecacheBuilder:
         finally:
             raw.close()
             cached.close()
+
+
+#以下是用于调试的主程序
+if __name__ == "__main__":
+    import argparse
+    import time
+
+    # 默认参数与 train_from_source.py 当前调试配置一致
+    parser = argparse.ArgumentParser(description="Debug WaveSequenceDataset")
+    parser.add_argument("--spectrum-dir", default="../data/RawSpectrum")
+    parser.add_argument("--wave-nc", default="../data/global/ERA5_2023_wave_global.nc")
+    parser.add_argument("--wind-nc", default="../data/global/ERA5_2023_wind_global.nc")
+    parser.add_argument("--altimetry-nc", default="../data/altimetry_no_al_merged_2023.nc")
+    parser.add_argument("--start-date", default="2023-06-01 00:00:00")
+    parser.add_argument("--end-date", default="2023-12-29 23:00:00")
+    parser.add_argument("--lon", type=float, nargs=2, default=[116.0, 124.0])
+    parser.add_argument("--lat", type=float, nargs=2, default=[30.0, 20.0])
+    parser.add_argument("--lead-time", type=int, default=24)
+    parser.add_argument("--train-split-ratio", type=float, default=0.9)
+    parser.add_argument("--index", type=int, default=0, help="Dataset local index to fetch")
+    args = parser.parse_args()
+
+    lon = tuple(args.lon)
+    lat = tuple(args.lat)
+    time_index = pd.date_range(start=args.start_date, end=args.end_date, freq="H")
+    total_samples = len(time_index) - args.lead_time
+    split_idx = int(total_samples * args.train_split_ratio)
+    train_idx = np.arange(split_idx)
+
+    print("=" * 50)
+    print("Debug WaveSequenceDataset")
+    print("=" * 50)
+    print(f"time_index: {len(time_index)} steps, train samples: {len(train_idx)}, fetch index: {args.index}")
+    print(f"lon={lon}, lat={lat}, lead_time={args.lead_time}")
+
+    t0 = time.time()
+    ds = WaveSequenceDataset(
+        spectrum_root_dir=args.spectrum_dir,
+        wave_nc_path=args.wave_nc,
+        wind_nc_path=args.wind_nc,
+        altimetry_nc_path=args.altimetry_nc,
+        lon=lon,
+        lat=lat,
+        indices=train_idx,
+        time_index=time_index,
+        lead_time=args.lead_time,
+        target_dx=0.05, #HSM
+    )
+
+    print(f"Dataset init done in {time.time() - t0:.2f}s, len={len(ds)}")
+
+    # 在此行设断点，逐步调试 __getitem__
+    sample = ds[args.index]
+    if len(sample) == 8:
+        spec_ini, forcings, bathy, spec_label, swh_alt, mask, sparse_mask, time_strs = sample
+    else:
+        spec_ini, forcings, bathy, spec_label, mask, sparse_mask, time_strs = sample
+        swh_alt = None
+
+    print("-" * 30)
+    print(f"spec_ini:    {tuple(spec_ini.shape)}")
+    print(f"forcings:    {tuple(forcings.shape)}")
+    print(f"bathy:       {tuple(bathy.shape)}")
+    print(f"spec_label:  {tuple(spec_label.shape)}")
+    if swh_alt is not None:
+        print(f"swh_alt:     {tuple(swh_alt.shape)}")
+    print(f"mask:        {tuple(mask.shape)}")
+    print(f"sparse_mask: {tuple(sparse_mask.shape)}")
+    print(f"time_strs:   {time_strs}")
+    print("=" * 50)
+
+    

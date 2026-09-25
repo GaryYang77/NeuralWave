@@ -109,6 +109,8 @@ def save_results_and_visualize(
     all_actual_times = []
     all_forcings = []
     all_altimetry_swh = []
+    all_buoy_swh = []  #LWF
+    all_buoy_mask = []  #LWF
     all_stability = []  # [num_samples_in_all_batches, lead_time]，1=稳定，0=出现NaN
 
     for batch_params in params_list:
@@ -123,6 +125,9 @@ def save_results_and_visualize(
         all_forcings.append(batch_params['forcings'])
         if 'altimetry_swh' in batch_params:
             all_altimetry_swh.append(batch_params['altimetry_swh'])
+        if 'buoy_swh' in batch_params and 'buoy_mask' in batch_params:  #LWF
+            all_buoy_swh.append(batch_params['buoy_swh'])  #LWF
+            all_buoy_mask.append(batch_params['buoy_mask'])  #LWF
         # 新增：收集稳定性矩阵
         if 'stability' in batch_params:
             all_stability.append(batch_params['stability'])
@@ -139,6 +144,12 @@ def save_results_and_visualize(
         all_altimetry_swh = np.concatenate(all_altimetry_swh, axis=0)
     else:
         all_altimetry_swh = None
+    if len(all_buoy_swh) > 0:  #LWF
+        all_buoy_swh = np.concatenate(all_buoy_swh, axis=0)  #LWF
+        all_buoy_mask = np.concatenate(all_buoy_mask, axis=0)  #LWF
+    else:  #LWF
+        all_buoy_swh = None  #LWF
+        all_buoy_mask = None  #LWF
     if len(all_stability) > 0:
         all_stability = np.concatenate(all_stability, axis=0).astype(np.uint8)
     else:
@@ -200,6 +211,12 @@ def save_results_and_visualize(
         all_altimetry_swh_filtered = _filter_first_axis(all_altimetry_swh)
     else:
         all_altimetry_swh_filtered = None
+    if all_buoy_swh is not None:  #LWF
+        all_buoy_swh_filtered = _filter_first_axis(all_buoy_swh)  #LWF
+        all_buoy_mask_filtered = _filter_first_axis(all_buoy_mask)  #LWF
+    else:  #LWF
+        all_buoy_swh_filtered = None  #LWF
+        all_buoy_mask_filtered = None  #LWF
 
     # 输出高度计 SWH 的整体 RMSE（与主指标日志风格一致）
     if all_altimetry_swh_filtered is not None and 'swh' in all_pred_params_filtered:
@@ -214,6 +231,27 @@ def save_results_and_visualize(
             logger.info(f"SWH(Altimetry) → RMSE={alt_rmse:.3f} m (N={alt_n})")
         else:
             logger.info("SWH(Altimetry) → RMSE=N/A (no valid altimetry points)")
+
+    # 浮标位置积分量：仿 swh_alt，写入 swh_buoy / mwd_buoy / mwp_buoy  #LWF
+    if all_buoy_swh_filtered is not None and all_buoy_mask_filtered is not None and 'swh' in all_pred_params_filtered:  #LWF
+        pred_swh = all_pred_params_filtered['swh']  #LWF
+        buoy_swh = all_buoy_swh_filtered  #LWF
+        buoy_m = all_buoy_mask_filtered.astype(bool)  #LWF
+        if buoy_m.shape != pred_swh.shape:  #LWF
+            buoy_m = np.broadcast_to(buoy_m, pred_swh.shape)  #LWF
+        buoy_valid = buoy_m & np.isfinite(buoy_swh) & (buoy_swh != 0)  #LWF
+        all_label_params_filtered['swh_buoy'] = np.where(buoy_valid, buoy_swh, np.nan)  #LWF
+        all_pred_params_filtered['swh_buoy'] = np.where(buoy_valid, pred_swh, np.nan)  #LWF
+        for p in ('mwd', 'mwp'):  #LWF
+            if p in all_pred_params_filtered:  #LWF
+                all_pred_params_filtered[f'{p}_buoy'] = np.where(buoy_m, all_pred_params_filtered[p], np.nan)  #LWF
+            if p in all_label_params_filtered:  #LWF
+                all_label_params_filtered[f'{p}_buoy'] = np.where(buoy_m, all_label_params_filtered[p], np.nan)  #LWF
+        buoy_rmse, _, buoy_n = _rmse_masked(pred_swh, buoy_swh, buoy_valid)  #LWF
+        if buoy_n > 0:  #LWF
+            logger.info(f"SWH(Buoy) → RMSE={buoy_rmse:.3f} m (N={buoy_n})")  #LWF
+        else:  #LWF
+            logger.info("SWH(Buoy) → RMSE=N/A (no valid buoy points)")  #LWF
 
     # 创建 xarray Dataset（仅保存稳定样本，避免 NaN 导致后续问题）
     coords = {'sample': filtered_indices, 'time_step': range(lead_time), 'lon': ds_info['lon'], 'lat': ds_info['lat']}
@@ -389,12 +427,19 @@ def _rmse_masked(pred: np.ndarray, label: np.ndarray, mask: np.ndarray):
 
 
 def _unpack_source_infer_batch(batch):
-    """WaveInferDataset：无高度计 7 项；有 altimetry_nc_path 时为 8 项（多 swh_alt）。"""
-    if len(batch) == 8:
+    """WaveInferDataset：无高度计 7 项；有 altimetry 时多 swh_alt；有浮标时在 mask 前多 buoy_swh、buoy_mask。"""  #shc
+    swh_alt = None
+    buoy_swh = None  #LWF
+    buoy_mask = None  #LWF
+    if len(batch) == 10:  #SHC
+        spec_input, forcings, bathy, spec_label, swh_alt, buoy_swh, buoy_mask, mask, sparse_mask, batch_time_strs = batch  #SHC
+    elif len(batch) == 9:  #SHC
+        spec_input, forcings, bathy, spec_label, buoy_swh, buoy_mask, mask, sparse_mask, batch_time_strs = batch  #SHC
+    elif len(batch) == 8:
         spec_input, forcings, bathy, spec_label, swh_alt, mask, sparse_mask, batch_time_strs = batch
-        return spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, swh_alt
-    spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = batch
-    return spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, None
+    else:
+        spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = batch
+    return spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, swh_alt, buoy_swh, buoy_mask  #LWF
 
 
 def _circular_rmse_deg_masked(pred_deg: np.ndarray, label_deg: np.ndarray, mask: np.ndarray):
@@ -532,6 +577,9 @@ def run_inference(
     altimetry_nc: Optional[str] = None,
     num_workers: int = 8,
     use_cached_loader: bool = False,
+    target_dx: Optional[float] = None,#HSM
+    bathymetry_nc: Optional[str] = None,  #hsm
+    buoy_nc: Optional[str] = None,  #shc
 ):
     """迁移后的主入口：统一使用新的 dataloader 进行推理。"""
     if not (spectrum_dir and wave_nc and wind_nc and start_date and end_date):
@@ -564,6 +612,9 @@ def run_inference(
         altimetry_nc=altimetry_nc,
         num_workers=num_workers,
         use_cached_loader=use_cached_loader,
+        target_dx=target_dx,
+        bathymetry_nc=bathymetry_nc,  #hsm
+        buoy_nc=buoy_nc,  #shc
     )
 
 
@@ -593,6 +644,9 @@ def run_inference_with_loader(
     altimetry_nc: Optional[str] = None,
     num_workers: int = 8,
     use_cached_loader: bool = False,
+    target_dx: Optional[float] = None,#HSM
+    bathymetry_nc: Optional[str] = None,  #hsm
+    buoy_nc: Optional[str] = None,  #shc
 ):
     """使用新的 dataloader_window 进行推理，保持原有逻辑与可视化。"""
     device = torch.device(device_str if torch.cuda.is_available() else "cpu")
@@ -605,7 +659,10 @@ def run_inference_with_loader(
     if sample_indices is None:
         sample_indices = list(range(0, max(0, total_samples)))
 
-    logger.info(f"Inference spatial subset: lon={lon}, lat={lat}; altimetry_nc={altimetry_nc}")
+    logger.info(
+        f"Inference spatial subset: lon={lon}, lat={lat}; "
+        f"target_dx={target_dx}; altimetry_nc={altimetry_nc}"
+    )
 
     # create_infer_dataloader maybe deprecated in the future, but we keep it for now for backward compatibility.
     loader_factory = create_cached_infer_dataloader if use_cached_loader else create_infer_dataloader
@@ -624,15 +681,27 @@ def run_inference_with_loader(
         lon=lon,
         lat=lat,
         altimetry_nc_path=altimetry_nc,
+        bathymetry_nc_path=bathymetry_nc,  #hsm
+        buoy_nc_path=buoy_nc,  #shc
+        target_dx=target_dx,
     )
     if use_cached_loader:
         loader_kwargs.update(start_date=start_date, end_date=end_date)
     infer_loader = loader_factory(**loader_kwargs)
 
     ds_obj = infer_loader.dataset
+    lon = getattr(ds_obj, 'spec_lon', None)
+    lat = getattr(ds_obj, 'spec_lat', None)
+    if lon is None or lat is None:
+        raise ValueError("spec_lon/spec_lat not available from inference dataset")
+    if target_dx is not None:#HSM
+        logger.info(
+            f"Dense-grid interpolation enabled: target_dx={target_dx}°, "
+            f"model grid lon={len(lon)} lat={len(lat)}"
+        )
     ds_info = {
-        'lon': np.asarray(ds_obj.spec_lon),
-        'lat': np.asarray(ds_obj.spec_lat),
+        'lon': np.asarray(lon),
+        'lat': np.asarray(lat),
         'theta': np.arange(7.5, 352.5 + 15, 15),
         'freq': np.full(30, 0.03453) * (1.1 ** np.arange(0, 30)),
         'num_sequences': len(sample_indices),
@@ -654,7 +723,7 @@ def run_inference_with_loader(
 
     pbar = tqdm(infer_loader, desc="Inference Batches")
     for b_idx, batch in enumerate(pbar):
-        spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, swh_alt = _unpack_source_infer_batch(batch)
+        spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs, swh_alt, buoy_swh, buoy_mask = _unpack_source_infer_batch(batch)  #LWF
         spec_input[torch.isnan(spec_input)] = 0.0
         spec_label[torch.isnan(spec_label)] = 0.0
         #print(batch_time_strs)
@@ -686,6 +755,10 @@ def run_inference_with_loader(
 
         pred_params = calculate_wave_parameters(spec_output_np, ds_info['freq'], ds_info['theta'])
         label_params = calculate_wave_parameters(spec_label_np, ds_info['freq'], ds_info['theta'])
+        
+        # from matplotlib.pyplot import plot,pcolor,colorbar,show
+        # pcolor(lon,lat,pred_params['swh'][0,-1,:,:].transpose());colorbar();show()
+        # pcolor(lon,lat,label_params['swh'][0,-1,:,:].transpose());colorbar();show()
 
         if compute_stokes:
             bathy_np = bathy.detach().cpu().numpy()
@@ -719,10 +792,15 @@ def run_inference_with_loader(
             mwp_rmse=f"{mwp_rmse:.3f}s",
         )
         if swh_alt is not None:
-            alt_np = swh_alt.detach().cpu().flip(-1).numpy()
+            alt_np = swh_alt.detach().cpu().numpy() #SHC更新后要去掉flip(-1)
             alt_mask = np.isfinite(alt_np) & (alt_np != 0)
             alt_rmse, _, _ = _rmse_masked(pred_params['swh'], alt_np, alt_mask)
             postfix["swh_alt_rmse"] = f"{alt_rmse:.3f}m"
+        if buoy_swh is not None and buoy_mask is not None:  #LWF
+            buoy_np = buoy_swh.detach().cpu().numpy()  #LWF
+            buoy_m = buoy_mask.detach().cpu().numpy().astype(bool) & np.isfinite(buoy_np) & (buoy_np != 0)  #LWF
+            buoy_rmse, _, _ = _rmse_masked(pred_params['swh'], buoy_np, buoy_m)  #LWF
+            postfix["swh_buoy_rmse"] = f"{buoy_rmse:.3f}m"  #LWF
         pbar.set_postfix(**postfix)
 
         # actual_times 应该是 [B, L]，因此对单批的时间序列进行按样本复制
@@ -768,6 +846,9 @@ def run_inference_with_loader(
         }
         if swh_alt is not None:
             batch_entry['altimetry_swh'] = swh_alt.detach().cpu().numpy()
+        if buoy_swh is not None and buoy_mask is not None:  #LWF
+            batch_entry['buoy_swh'] = buoy_swh.detach().cpu().numpy()  #LWF
+            batch_entry['buoy_mask'] = buoy_mask.detach().cpu().numpy()  #LWF
         integral_params_list.append(batch_entry)
 
     if getattr(ds_obj, "ds_alt", None) is not None:
@@ -859,6 +940,10 @@ if __name__ == '__main__':
                         metavar=('MIN', 'MAX'), help='Longitude range (0–360), same as training')
     parser.add_argument('--lat', type=float, nargs=2, default=(30.0, 0.0),
                         metavar=('MAX', 'MIN'), help='Latitude range (max first), same as training')
+    parser.add_argument('--target-dx', type=float, default=None,#HSM
+                        help='Optional dense-grid spacing in degrees (e.g. 0.05). Must match training.')
+    parser.add_argument('--bathymetry-nc', type=str, default=None, help='Optional 0.05-degree bathymetry NetCDF with a depth variable')  #hsm
+    parser.add_argument('--buoy-nc', type=str, default=None, help='Path to preprocessed buoy NetCDF with SWH observations')  #shc
 
     # Inference-only / shared with train defaults where applicable
     parser.add_argument('--model-path', type=str, default=None, help='Path to trained model .pth (optional)')
@@ -932,4 +1017,13 @@ if __name__ == '__main__':
         altimetry_nc=alt_nc,
         num_workers=args.num_workers,
         use_cached_loader=args.cached_loader,
+        target_dx=args.target_dx,
+        bathymetry_nc=args.bathymetry_nc,  #hsm
+        buoy_nc=args.buoy_nc,  #shc
     )
+
+    # 推理结束后调用 visualize_infer 画散点图  #LWF
+    if args.save_sample_nc:  #LWF
+        nc_path = os.path.join(args.results_dir, "integral_parameters", "wave_parameters.nc")  #LWF
+        save_dir = os.path.join(args.results_dir, "integral_parameters")  #LWF
+        os.system(f'python visualize_infer.py --nc-path "{nc_path}" --save-dir "{save_dir}"')  #LWF

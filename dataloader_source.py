@@ -40,15 +40,18 @@ class CachedBatchDataset(torch.utils.data.Dataset):
             meta = json.load(f)
         self.spec_lon = np.array(meta.get("spec_lon", []))
         self.spec_lat = np.array(meta.get("spec_lat", []))
+        self.target_lon = self.spec_lon#hsm
+        self.target_lat = self.spec_lat#hsm
         # Per-region coord maps (for heterogeneous grids)
         self.region_lon_map = {k: np.array(v) for k, v in meta.get("region_lons", {}).items()}
         self.region_lat_map = {k: np.array(v) for k, v in meta.get("region_lats", {}).items()}
         self.num_batches = int(meta.get("num_batches", 0))
         self.has_region = bool(meta.get("has_region", False))
         self.has_altimetry = bool(meta.get("has_altimetry", False))
+        self.has_buoy = bool(meta.get("has_buoy", False))  #SHC
         self.region_names = meta.get("region_names", []) if self.has_region else []
 
-        self.batch_files = sorted(glob.glob(os.path.join(cache_dir, "batch_*.npz")))
+        self.batch_files = sorted(glob.glob(os.path.join(cache_dir, "batch_*.npz")), key=lambda x: int(os.path.basename(x).split("_")[-1].split(".")[0]))#hsm
         if len(self.batch_files) != self.num_batches:
             raise RuntimeError("Cached batch files count mismatch or incomplete")
 
@@ -64,6 +67,8 @@ class CachedBatchDataset(torch.utils.data.Dataset):
         mask_b = data["mask"]
         sparse_b = data["sparse"]
         alt_b = data["altimetry"] if "altimetry" in data.files else None
+        buoy_swh_b = data["buoy_swh"] if "buoy_swh" in data.files else None  #SHC
+        buoy_mask_b = data["buoy_mask"] if "buoy_mask" in data.files else None  #SHC
         region_b = data["region"] if self.has_region and "region" in data.files else None
         time_strs = data["time_strs"].tolist() if "time_strs" in data.files else None
 
@@ -75,6 +80,8 @@ class CachedBatchDataset(torch.utils.data.Dataset):
         )
         if self.has_altimetry and alt_b is not None:
             result += (torch.from_numpy(alt_b).float(),)
+        if self.has_buoy and buoy_swh_b is not None and buoy_mask_b is not None:  #SHC
+            result += (torch.from_numpy(buoy_swh_b).float(), torch.from_numpy(buoy_mask_b).bool())  #SHC
         result += (
             torch.from_numpy(mask_b).bool(),
             torch.from_numpy(sparse_b).bool(),
@@ -364,6 +371,9 @@ def create_train_val_dataloaders_from_source(
     lon=None,          #by LWF
     lat=None,          #by LWF
     sample_interval: int = 1,
+    target_dx=None,#HSM
+    bathymetry_nc=None, # 0.05° 水深数据 #hsm
+    buoy_nc=None,      #shc: preprocessed buoy NetCDF path
 ):
     """Create train/val loaders directly from source spectra and ERA5 wave/wind.
 
@@ -392,6 +402,9 @@ def create_train_val_dataloaders_from_source(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         sparse_mask_path=sparse_mask_path,
+        bathymetry_nc_path=bathymetry_nc,  #hsm
+        buoy_nc_path=buoy_nc,  #shc
+        target_dx=target_dx,
     )
     val_ds = WaveSequenceDataset(
         spectrum_root_dir=spectrum_dir,
@@ -405,6 +418,9 @@ def create_train_val_dataloaders_from_source(
         rescale_forcings=rescale_forcings,
         norm_stats_path=norm_stats_path,
         sparse_mask_path=sparse_mask_path,
+        bathymetry_nc_path=bathymetry_nc,  #hsm
+        buoy_nc_path=buoy_nc,  #shc
+        target_dx=target_dx,
     )
     #train_ds.__getitem__(0)
     generator = torch.Generator(device="cpu")
@@ -559,6 +575,14 @@ def _make_cache_dir(args) -> str:
     sample_interval = getattr(args, "sample_interval", 1)
     if sample_interval > 1:
         key += f"_si{sample_interval}"
+    target_dx = getattr(args, "target_dx", None)#HSM
+    if target_dx is not None:
+        key += f"_dx{target_dx}"
+    buoy_part = getattr(args, "buoy_nc", None)  #shc
+    if buoy_part:  #shc
+        buoy_abs = os.path.abspath(os.path.expanduser(str(buoy_part)))  #shc
+        buoy_name = os.path.basename(buoy_abs)  #shc
+        key += f"_buoy_{buoy_name}"  #shc
     region_batch_sizes = getattr(args, "region_batch_sizes", None)
     if region_batch_sizes:
         mapping_str = "-".join(f"{k}:{region_batch_sizes[k]}" for k in sorted(region_batch_sizes.keys()))
@@ -577,20 +601,32 @@ def _split_source_batch(batch):
     """Normalize raw/cached source batches to named pieces for cache writing."""
     spec_b, forc_b, bathy_b, spec_label_b = batch[0], batch[1], batch[2], batch[3]
     alt_b = None
+    buoy_swh_b = None  #SHC
+    buoy_mask_b = None  #SHC
     region_b = None
     time_strs = None
     if len(batch) == 7:
         mask_b, sparse_b, time_strs = batch[4], batch[5], batch[6]
     elif len(batch) == 8:
-        if torch.is_tensor(batch[4]) and batch[4].dtype == torch.bool:
+        if torch.is_tensor(batch[4]) and batch[4].dtype == torch.bool:  #SHC
             mask_b, sparse_b, region_b, time_strs = batch[4], batch[5], batch[6], batch[7]
         else:
             alt_b, mask_b, sparse_b, time_strs = batch[4], batch[5], batch[6], batch[7]
     elif len(batch) == 9:
-        alt_b, mask_b, sparse_b, region_b, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8]
+        if torch.is_tensor(batch[7]) and batch[7].dtype == torch.bool:  #SHC
+            buoy_swh_b, buoy_mask_b, mask_b, sparse_b, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8]  #SHC
+        else:
+            alt_b, mask_b, sparse_b, region_b, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8]
+    elif len(batch) == 10:
+        if torch.is_tensor(batch[5]) and batch[5].dtype == torch.bool and torch.is_tensor(batch[6]) and batch[6].dtype == torch.bool and torch.is_tensor(batch[7]) and batch[7].dtype == torch.bool:  #SHC
+            buoy_swh_b, buoy_mask_b, mask_b, sparse_b, region_b, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8], batch[9]  #SHC
+        else:
+            alt_b, buoy_swh_b, buoy_mask_b, mask_b, sparse_b, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8], batch[9]  #SHC
+    elif len(batch) == 11:
+        alt_b, buoy_swh_b, buoy_mask_b, mask_b, sparse_b, region_b, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8], batch[9], batch[10]  #SHC
     else:
         raise ValueError(f"Unexpected source batch length: {len(batch)}")
-    return spec_b, forc_b, bathy_b, spec_label_b, alt_b, mask_b, sparse_b, region_b, time_strs
+    return spec_b, forc_b, bathy_b, spec_label_b, alt_b, buoy_swh_b, buoy_mask_b, mask_b, sparse_b, region_b, time_strs  #SHC
 
 
 def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str) -> int:
@@ -599,7 +635,7 @@ def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str)
     os.makedirs(split_dir, exist_ok=True)
     count = 0
     for batch_idx, batch in enumerate(loader):
-        spec_b, forc_b, bathy_b, spec_label_b, alt_b, mask_b, sparse_b, region_b, time_strs = _split_source_batch(batch)
+        spec_b, forc_b, bathy_b, spec_label_b, alt_b, buoy_swh_b, buoy_mask_b, mask_b, sparse_b, region_b, time_strs = _split_source_batch(batch)  #SHC
         save_kwargs = {
             "spec": spec_b.numpy(),
             "forcings": forc_b.numpy(),
@@ -610,6 +646,9 @@ def _write_cache_batchwise(split_name: str, loader: DataLoader, cache_root: str)
         }
         if alt_b is not None:
             save_kwargs["altimetry"] = alt_b.numpy()
+        if buoy_swh_b is not None and buoy_mask_b is not None:  #SHC
+            save_kwargs["buoy_swh"] = buoy_swh_b.numpy()  #SHC
+            save_kwargs["buoy_mask"] = buoy_mask_b.numpy()  #SHC
         if region_b is not None:
             save_kwargs["region"] = region_b.cpu().numpy() if torch.is_tensor(region_b) else np.asarray(region_b, dtype=np.int64)
         if time_strs is not None:
@@ -632,6 +671,9 @@ def write_cache_metadata(ds_obj, split_dir, num_batches: int):
         "num_batches": num_batches,
         "has_region": has_region,
         "has_altimetry": bool(getattr(ds_obj, "altimetry_nc_path", None)),
+        "bathymetry_nc_path": getattr(ds_obj, "bathymetry_nc_path", None),  #hsm
+        "has_buoy": bool(getattr(ds_obj, "buoy_nc_path", None)),  #shc
+        "buoy_nc_path": getattr(ds_obj, "buoy_nc_path", None),  #shc
         "region_names": getattr(ds_obj, "region_names", []) if has_region else [],
         "region_lons": region_lons,
         "region_lats": region_lats,
@@ -708,6 +750,9 @@ def create_infer_dataloader(
     lon=None,
     lat=None,
     altimetry_nc_path=None,
+    bathymetry_nc_path=None,  #hsm
+    buoy_nc_path=None,  #shc
+    target_dx=None,#HSM
 ):
     """Create an inference DataLoader using WaveInferDataset with non-contiguous indices."""
 
@@ -724,6 +769,9 @@ def create_infer_dataloader(
         lon=lon,
         lat=lat,
         altimetry_nc_path=altimetry_nc_path,
+        bathymetry_nc_path=bathymetry_nc_path,  #hsm
+        buoy_nc_path=buoy_nc_path,  #shc
+        target_dx=target_dx,
     )
 
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=True)
@@ -743,6 +791,9 @@ def create_cached_infer_dataloader(
     lon=None,
     lat=None,
     altimetry_nc_path=None,
+    bathymetry_nc_path=None,  #hsm
+    buoy_nc_path=None,  #shc
+    target_dx=None,#HSM
 ):
     """Create an inference DataLoader using WaveInferDataset with non-contiguous indices."""
     import argparse
@@ -762,7 +813,11 @@ def create_cached_infer_dataloader(
     args.lat = lat
     args.altimetry_nc = altimetry_nc_path
     args.altimetry_nc_path = altimetry_nc_path
+    args.bathymetry_nc = bathymetry_nc_path  #hsm
+    args.bathymetry_nc_path = bathymetry_nc_path  #hsm
+    args.buoy_nc = buoy_nc_path  #shc
     args.cache_root = None
+    args.target_dx = target_dx
     cache_root = _make_cache_dir(args)
     print(f"Cached to {cache_root}")
     os.makedirs(cache_root, exist_ok=True)
@@ -777,7 +832,10 @@ def create_cached_infer_dataloader(
             lon=lon, lat=lat,         #by LWF
             indices= sample_indices,
             time_index=time_index,
-            lead_time=lead_time)
+            lead_time=lead_time,
+            bathymetry_nc_path=bathymetry_nc_path,  #hsm
+            buoy_nc_path=buoy_nc_path,  #shc
+            target_dx=target_dx)
         test_loader = DataLoader(test_ds, batch_size=None,
             shuffle=False, num_workers=num_workers,pin_memory=True)
 
@@ -798,220 +856,51 @@ def create_cached_infer_dataloader(
     return test_loader_cached
 
 if __name__ == "__main__":
-    import sys
-    import time
+    # 与当前 inference_from_source.py 调试命令一致；直接构造 WaveSequenceDataset 便于断点
+    spectrum_dir = "../data/RawSpectrum"
+    wave_nc = "../data/global/ERA5_2023_wave_global.nc"
+    wind_nc = "../data/global/ERA5_2023_wind_global.nc"
+    altimetry_nc = "../data/altimetry_no_al_TWS_2023.nc"
+    start_date = "2023-06-01 00:00:00"
+    end_date = "2023-12-29 23:00:00"
+    lon = (116.0, 124.0)
+    lat = (30.0, 20.0)
+    lead_time = 24
+    sample_indices = [0, 3000, 6000]
+    target_dx = 0.05
 
-    print("="*50)
-    print("开始测试 NeuralWave Dataset (On-the-fly Mode)")
-    print("="*50)
+    time_index = pd.date_range(start=start_date, end=end_date, freq="H")
 
-    # # --- 1. 配置路径 (请根据您的实际环境确认) ---
-    # # 假设脚本运行目录是 D:\GaryYang77\DataCollectionAndPreprocess\ 或类似
-
-    # # GRIB 文件夹根目录
-    SPEC_DIR = "../data/RawSpectrum/Global"
-
-    # # 原始 ERA5 NC 文件路径
-    WAVE_NC_FILE = "../data/global/ERA5_2022_wave_global.nc"
-    WIND_NC_FILE = "../data/global/ERA5_2022_wind_global.nc"
-    ALTI_NC_FILE = "../data/altimetry_no_al_merged_2022.nc"
-    # # 统计文件 (如果 rescale_forcings=False, 这个文件可以不存在，传 None 即可)
-    # # 建议先运行 cal_stats_raw.py 生成这个文件
-    # # STATS_FILE = "./data/raw_stats.json"
-
-    # # 测试参数
-    BATCH_SIZE = 1
-    LEAD_TIME = 3  # 预测未来 12 小时
-    NUM_WORKERS = 0 # 【调试关键】设置为0可以在主进程中运行，报错信息更直观
-
-    # # 时间范围 (选取 2022 年 1 月的前几天进行快速测试)
-    START_DATE = '2022-01-03 00:00:00'
-    END_DATE = '2022-01-07 23:00:00'
-
-    # # --- 2. 创建 DataLoader ---
-    # try:
-    #     print(f"\n正在创建 Loader...")
-    #     print(f" - Wave Source: {WAVE_NC_FILE}")
-    #     print(f" - Wind Source: {WIND_NC_FILE}")
-
-    #     train_loader, val_loader = create_raw_dataloaders(
-    #         spectrum_dir=SPEC_DIR,
-    #         wave_nc=WAVE_NC_FILE,
-    #         wind_nc=WIND_NC_FILE,
-    #         start_date=START_DATE,
-    #         end_date=END_DATE,
-    #         lead_time=LEAD_TIME,
-    #         batch_size=BATCH_SIZE,
-    #         num_workers=NUM_WORKERS,
-    #         rescale_forcings=False, # 先测试不归一化的原始数据
-    #         norm_stats_path= None
-    #     )
-    #     print("Loader 创建成功！")
-
-    # except Exception as e:
-    #     print(f"Loader 创建失败: {e}")
-    #     import traceback
-    #     traceback.print_exc()
-    #     sys.exit(1)
-
-    # # --- 3. 迭代测试 (取一个 Batch) ---
-    # print("\n正在尝试读取第一个 Batch 数据 (这可能需要几秒钟读取 GRIB)...")
-    # t0 = time.time()
-
-    # try:
-    #     # 从 train_loader 中获取第一个 batch
-    #     for batch_idx, batch_data in enumerate(train_loader):
-    #         # 解包数据
-    #         # Dataset 返回: (spec_input, forcings, bathy, spec_label, mask, sparse_mask)
-    #         spec_input, forcings, bathy, spec_label, mask, sparse_mask, batch_time_strs = batch_data
-
-    #         t1 = time.time()
-    #         print(f"Batch 读取完成，耗时: {t1 - t0:.2f} 秒")
-
-    #         print("-" * 30)
-    #         print(f"Batch Size: {BATCH_SIZE}")
-    #         print(f"Lead Time:  {LEAD_TIME}")
-    #         print("-" * 30)
-
-    #         # --- 4. 打印维度形状检查 ---
-    #         print(">>> Tensor Shapes check:")
-
-    #         # [Batch, 1, Lon, Lat, Dir, Freq]
-    #         print(f"1. Spec Input (t0):    {spec_input.shape}")
-
-    #         # [Batch, LeadTime, Lon, Lat, 3] (3 = Bathy, U, V)
-    #         print(f"2. Forcings (Features):{forcings.shape}")
-
-    #         # [Batch, LeadTime, Lon, Lat]
-    #         print(f"3. Bathy (Raw slice):  {bathy.shape}")
-
-    #         # [Batch, LeadTime, Lon, Lat, Dir, Freq]
-    #         print(f"4. Spec Label (Target):{spec_label.shape}")
-
-    #         # [Batch, 1, Lon, Lat, 1]
-    #         print(f"5. Mask (Static):      {mask.shape}")
-
-    #         # [Batch, 1, Lon, Lat, 1]
-    #         print(f"6. Sparse Mask:        {sparse_mask.shape}")
-
-    #         # 7. Time Info
-    #         print(f"7. Time Info Shape:    {len(batch_time_strs)} (Batch Size) x {len(batch_time_strs)} (Lead Time)")
-    #         print(f"   Time_info:      {batch_time_strs}")
-
-    #         print("-" * 30)
-
-    #         # --- 5. 数值有效性检查 ---
-    #         print(">>> Data Validity check:")
-
-    #         # 检查是否有 NaN
-    #         has_nan = torch.isnan(spec_input).any() or torch.isnan(forcings).any()
-    #         print(f" - Contains NaN?       {'YES (Warning!)' if has_nan else 'No'}")
-
-    #         # 检查 Mask 有效点数量
-    #         ocean_points = mask.sum()
-    #         print(f" - Ocean Points count: {ocean_points.item()} / {mask.numel()} pixels")
-
-    #         # 检查数值范围 (简单的物理意义检查)
-    #         print(f" - Bathy Range (m):    Min={bathy.min():.2f}, Max={bathy.max():.2f}")
-    #         print(f" - Wind U Range (m/s): Min={forcings[..., 1].min():.2f}, Max={forcings[..., 1].max():.2f}")
-    #         print(f" - Spectrum Max val:   {spec_input.max():.6f}")
-
-    #         # 检查时间维度是否匹配
-    #         # Forcings 的时间维应该是 lead_time
-    #         if forcings.shape[1] == LEAD_TIME:
-    #             print(" - Temporal Dimension: Correct (Matches Lead Time)")
-    #         else:
-    #             print(f" - Temporal Dimension: INCORRECT! Expected {LEAD_TIME}, got {forcings.shape[1]}")
-
-    #         print("="*50)
-    #         print("测试通过！Dataset 逻辑正常。")
-    #         break # 只测一个 batch
-
-    # except Exception as e:
-    #     print(f"\n读取 Batch 时发生错误: {e}")
-    #     import traceback
-    #     traceback.print_exc()
-
-    # --- 6. 测试 create_cached_infer_dataloader（参数与推理入口一致，风格同上）---
-    print("\n" + "=" * 50)
-    print("开始测试 create_cached_infer_dataloader (Infer cache 路径)")
     print("=" * 50)
+    print("Debug WaveSequenceDataset")
+    print("=" * 50)
+    print(f"time_index={len(time_index)}, indices={sample_indices}")
+    print(f"lon={lon}, lat={lat}, lead_time={lead_time}, target_dx={target_dx}")
 
-    time_index_lu = pd.date_range(start=START_DATE, end=END_DATE, freq="H")
-    total_samples_lu = len(time_index_lu) - LEAD_TIME
-    sample_indices_lu = list(range(0, min(2, max(0, total_samples_lu))))
+    ds = WaveSequenceDataset(
+        spectrum_root_dir=spectrum_dir,
+        wave_nc_path=wave_nc,
+        wind_nc_path=wind_nc,
+        altimetry_nc_path=altimetry_nc,
+        lon=lon,
+        lat=lat,
+        indices=sample_indices,
+        time_index=time_index,
+        lead_time=lead_time,
+        target_dx=target_dx,
+    )
+    print(f"len(ds)={len(ds)}")
 
-    print(f"\n正在创建 create_cached_infer_dataloader ...")
-    print(f" - time_index 长度: {len(time_index_lu)}, sample_indices: {sample_indices_lu}")
-
-    try:
-        infer_loader_cached = create_cached_infer_dataloader(
-            spectrum_dir=SPEC_DIR,
-            wave_nc=WAVE_NC_FILE,
-            wind_nc=WIND_NC_FILE,
-            start_date=START_DATE,end_date=END_DATE,
-            sample_indices=sample_indices_lu,
-            time_index=time_index_lu,
-            lead_time=LEAD_TIME,
-            batch_size=BATCH_SIZE,
-            num_workers=NUM_WORKERS,
-            rescale_forcings=False,
-            norm_stats_path=None,
-            sparse_mask_path=None,
-            lon=(110, 140),
-            lat=(30,0),
-            altimetry_nc_path=ALTI_NC_FILE,
-        )
-        print("create_cached_infer_dataloader 返回 Loader 成功。")
-    except Exception as e:
-        print(f"create_cached_infer_dataloader 创建失败: {e}")
-        import traceback
-        traceback.print_exc()
-    else:
-        print("\n正在尝试读取第一个 Batch（Lu loader）...")
-        t0_lu = time.time()
-        try:
-            for batch_idx, (spec_input, forcings, bathy, spec_label, swh_alt,
-                            mask, sparse_mask, batch_time_strs) in enumerate(infer_loader_cached):
-
-                t1_lu = time.time()
-                print(f"Batch 读取完成，耗时: {t1_lu - t0_lu:.2f} 秒")
-
-                print("-" * 30)
-                print(f"Batch Size: {BATCH_SIZE}")
-                print(f"Lead Time:  {LEAD_TIME}")
-                print("-" * 30)
-
-                print(">>> Tensor Shapes check (Lu):")
-                print(f"1. Spec Input (t0):    {spec_input.shape}")
-                print(f"2. Forcings (Features):{forcings.shape}")
-                print(f"3. Bathy (Raw slice):  {bathy.shape}")
-                print(f"4. Spec Label (Target):{spec_label.shape}")
-                if swh_alt is not None:
-                    print(f"4b. Altimetry SWH:     {swh_alt.shape}")
-                print(f"5. Mask (Static):      {mask.shape}")
-                print(f"6. Sparse Mask:        {sparse_mask.shape}")
-                print(f"7. Time Info:          {batch_time_strs}")
-
-                print("-" * 30)
-                print(">>> Data Validity check (Lu):")
-                has_nan = torch.isnan(spec_input).any() or torch.isnan(forcings).any()
-                print(f" - Contains NaN?       {'YES (Warning!)' if has_nan else 'No'}")
-                ocean_points = mask.sum()
-                print(f" - Ocean Points count: {ocean_points.item()} / {mask.numel()} pixels")
-                print(f" - Bathy Range (m):    Min={bathy.min():.2f}, Max={bathy.max():.2f}")
-                print(f" - Wind U Range (m/s): Min={forcings[..., 1].min():.2f}, Max={forcings[..., 1].max():.2f}")
-                print(f" - Spectrum Max val:   {spec_input.max():.6f}")
-
-                if forcings.shape[1] == LEAD_TIME:
-                    print(" - Temporal Dimension: Correct (Matches Lead Time)")
-                else:
-                    print(f" - Temporal Dimension: INCORRECT! Expected {LEAD_TIME}, got {forcings.shape[1]}")
-
-                print("=" * 50)
-                print("create_cached_infer_dataloader 单 Batch 测试结束。")
-                break
-        except Exception as e:
-            print(f"\n读取 Lu loader Batch 时发生错误: {e}")
-            import traceback
-            traceback.print_exc()
+    # 在此行设断点，逐步调试 __getitem__
+    sample = ds[0]
+    names = ["spec_ini", "forcings", "bathy", "spec_label"]
+    if len(sample) == 8:
+        names.append("swh_alt")
+    names += ["mask", "sparse_mask", "time_strs"]
+    print("-" * 30)
+    for name, item in zip(names, sample):
+        if hasattr(item, "shape"):
+            print(f"{name}: {tuple(item.shape)}")
+        else:
+            print(f"{name}: {item}")
+    print("=" * 50)

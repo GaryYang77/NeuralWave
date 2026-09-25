@@ -11,10 +11,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
 # Defaults (adjust to your environment)
-SPECTRUM_DIR="../data/Global/wave_spectrum_nc_2022"
-WAVE_NC="../data/ERA5_2022_wave_global.nc"
-WIND_NC="../data/ERA5_2022_wind_global.nc"
-ALTIMETRY_NC="../data/altimetry_no_al_merged_2022.nc"
+SPECTRUM_DIR="../WaveDataProcess/data/Global/wave_spectrum_nc_2022"
+WAVE_NC="../WaveDataProcess/data/ERA5_2022_wave_global.nc"
+WIND_NC="../WaveDataProcess/data/ERA5_2022_wind_global.nc"
+ALTIMETRY_NC="../WaveDataProcess/data/altimetry_no_al_merged_2022.nc"
 START_DATE='2022-01-03 00:00:00'
 END_DATE='2022-01-04 23:00:00'
 LON0=110.0
@@ -22,8 +22,8 @@ LON1=125.0
 LAT0=30.0
 LAT1=15.0
 
-CONFIG_FILE="./model_configs/model_unetParam_c5.gin"
-MODEL_PATH="saved_models/with_pretrain_model_model_unetParam_c5_learnW"
+CONFIG_FILE="./model_configs/model_mlp.gin"
+MODEL_PATH="./examples/outputs/demo_train/best_model.pth"
 RESULTS_DIR="./infer_results/outputs/demo_infer_from_source"
 
 BATCH_SIZE=1

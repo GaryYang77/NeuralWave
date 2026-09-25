@@ -24,6 +24,7 @@ from utils.logger import create_logger
 from neuralwave import NeuralWave
 from visualization import create_training_summary_report
 
+from matplotlib.pyplot import plot,pcolor,colorbar,show
 # Global reproducibility helpers (added)
 def set_global_seed(seed: int, deterministic: bool = False):
     os.environ.setdefault("PYTHONHASHSEED", str(seed))
@@ -103,14 +104,20 @@ def load_spec_norm_params(path: str | None, device: torch.device):
 def _unpack_source_train_batch(batch):
     """Return source-training batch fields with optional altimetry SWH."""
     spec_ini, forcings, bathy, spec_label = batch[0], batch[1], batch[2], batch[3]
-    if len(batch) == 8 and not (torch.is_tensor(batch[4]) and batch[4].dtype == torch.bool):
+    swh_label = None  #SHC
+    buoy_swh = None  #SHC
+    buoy_mask = None  #SHC
+    if len(batch) == 10:  #SHC
+        swh_label, buoy_swh, buoy_mask, mask, sparse_mask, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8], batch[9]  #SHC
+    elif len(batch) == 9:  #SHC
+        buoy_swh, buoy_mask, mask, sparse_mask, time_strs = batch[4], batch[5], batch[6], batch[7], batch[8]  #SHC
+    elif len(batch) == 8 and not (torch.is_tensor(batch[4]) and batch[4].dtype == torch.bool):  #SHC
         swh_label, mask, sparse_mask, time_strs = batch[4], batch[5], batch[6], batch[7]
     elif len(batch) == 7:
-        swh_label = None
         mask, sparse_mask, time_strs = batch[4], batch[5], batch[6]
     else:
         raise ValueError(f"Unexpected source training batch length: {len(batch)}")
-    return spec_ini, forcings, bathy, spec_label, swh_label, mask, sparse_mask, time_strs
+    return spec_ini, forcings, bathy, spec_label, swh_label, buoy_swh, buoy_mask, mask, sparse_mask, time_strs  #SHC
 
 
 def _spectra_to_swh(spectra: torch.Tensor, model: nn.Module) -> torch.Tensor:
@@ -120,7 +127,7 @@ def _spectra_to_swh(spectra: torch.Tensor, model: nn.Module) -> torch.Tensor:
     energy = torch.sum(spectra * df * dtheta, dim=(-1, -2))
     return 4.0 * torch.sqrt(torch.clamp(energy, min=0.0))
 
-def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None, input_norm=None, swh_weight=0.0):
+def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience, save_dir, device, spec_norm=None, input_norm=None, swh_weight=0.0, buoy_weight=0.0):  #SHC
     logger.info("Starting Model Training with Performance Profiling")
     model.to(device)
     loss_func = nn.MSELoss(reduction='none')
@@ -143,12 +150,14 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         train_loss_sum = 0.0
         train_swh_loss_sum = 0.0
         train_swh_batches = 0
+        train_buoy_loss_sum = 0.0  #SHC
+        train_buoy_batches = 0  #SHC
 
         prefetcher = Prefetcher(train_loader, device) if device.type == 'cuda' else train_loader
         pbar = tqdm(prefetcher, desc=f"Epoch {epoch+1}/{epochs} [Train]", total=len(train_loader))
 
         for batch in pbar:
-            spec_ini, forcings, bathy, spec_label, swh_label, mask, sparse_mask, _ = _unpack_source_train_batch(batch)
+            spec_ini, forcings, bathy, spec_label, swh_label, buoy_swh, buoy_mask, mask, sparse_mask, _ = _unpack_source_train_batch(batch)  #SHC
             with profiler.profile("1. Data Loading"):
                 spec_ini[torch.isnan(spec_ini)] = 0.0
                 spec_label[torch.isnan(spec_label)] = 0.0
@@ -191,12 +200,13 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     torch.masked_select(spec_label_for_loss, loss_mask),
                 ).mean()
 
-                swh_loss = torch.tensor(0.0, device=device) 
+                swh_loss = torch.tensor(0.0, device=device)
                 if swh_label is not None and swh_weight > 0:
-                    swh_label = swh_label.flip(-1)
+                    #swh_label = swh_label.flip(-1) #孙浩辰版本的代码不能开这个
                     swh_mask = torch.isfinite(swh_label)
                     if swh_mask.any():
                         swh_pred = _spectra_to_swh(spec_output_rollout, model)
+                        #pcolor(lon,lat,swh_pred[0,-1,:,:].detach().cpu().numpy().transpose());pcolor(lon,lat,swh_label[0,-1,:,:].detach().cpu().numpy().transpose());colorbar();show()
                         swh_loss = loss_func(
                             torch.masked_select(swh_pred, swh_mask),
                             torch.masked_select(swh_label, swh_mask),
@@ -205,15 +215,24 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                             swh_loss = torch.tensor(0.0, device=device)
                         train_swh_loss_sum += swh_loss.item()
                         train_swh_batches += 1
-                    
-                    sig1 = torch.std(spec_output_for_loss.view(-1,1)).item() #某个batch的spectrum标准差/总体标准差？
-                    sig2 = torch.std(swh_pred.view(-1,1)).item()             #某个batch的swh标准差/总体标准差？
-                    loss = spectrum_loss / sig1**2/2 + swh_loss / sig2**2/2 + np.log(sig1 * sig2)
-                else:
-                    loss = spectrum_loss
 
-                #loss = spectrum_loss + swh_weight * swh_loss
-                
+                buoy_loss = torch.tensor(0.0, device=device)  #SHC
+                if buoy_swh is not None and buoy_mask is not None and buoy_weight > 0:  #SHC
+                    buoy_valid = buoy_mask.bool() & torch.isfinite(buoy_swh) & (buoy_swh != 0)  #SHC
+                    if buoy_valid.any():  #SHC
+                        buoy_pred = _spectra_to_swh(spec_output_rollout, model)  #SHC
+                        #print(f'Buoy values {torch.masked_select(buoy_pred, buoy_valid)}')
+                        #pcolor(lon,lat,buoy_pred[0,0,:,:].detach().cpu().numpy().transpose());colorbar();show()
+                        buoy_loss = loss_func(  #SHC
+                            torch.masked_select(buoy_pred, buoy_valid),  #SHC
+                            torch.masked_select(buoy_swh, buoy_valid),  #SHC
+                        ).mean()  #SHC
+                        if torch.isnan(buoy_loss):  #SHC
+                            buoy_loss = torch.tensor(0.0, device=device)  #SHC
+                        train_buoy_loss_sum += buoy_loss.item()  #SHC
+                        train_buoy_batches += 1  #SHC
+
+                loss = spectrum_loss + swh_weight * swh_loss + buoy_weight * buoy_loss  #SHC
 
             train_loss_sum += loss.item()
             with profiler.profile("4. Backward Pass"):
@@ -221,20 +240,23 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
             with profiler.profile("5. Optimizer Step"):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
-            pbar.set_postfix(loss=f"{loss.item():.6f}", swh=f"{swh_loss.item():.6f}", lr=f"{scheduler.get_last_lr()[0]:.1e}")
+            pbar.set_postfix(loss=f"{loss.item():.6f}", swh=f"{swh_loss.item():.6f}", buoy=f"{buoy_loss.item():.6f}", lr=f"{scheduler.get_last_lr()[0]:.1e}")  #SHC
 
         profiler.report()
         epoch_train_loss = train_loss_sum / len(train_loader)
         epoch_train_swh_loss = train_swh_loss_sum / max(train_swh_batches, 1)
+        epoch_train_buoy_loss = train_buoy_loss_sum / max(train_buoy_batches, 1)  #SHC
 
         model.eval()
         val_loss_sum = 0.0
         val_swh_loss_sum = 0.0
         val_swh_batches = 0
+        val_buoy_loss_sum = 0.0  #SHC
+        val_buoy_batches = 0  #SHC
         with torch.no_grad():
             val_prefetcher = Prefetcher(val_loader, device) if device.type == 'cuda' else val_loader
             for batch_v in val_prefetcher:
-                spec_ini_v, forcings_v, bathy_v, spec_label_v, swh_label_v, mask_v, sparse_mask_v, _ = _unpack_source_train_batch(batch_v)
+                spec_ini_v, forcings_v, bathy_v, spec_label_v, swh_label_v, buoy_swh_v, buoy_mask_v, mask_v, sparse_mask_v, _ = _unpack_source_train_batch(batch_v)  #SHC
                 spec_ini_v[torch.isnan(spec_ini_v)] = 0.0
                 spec_label_v[torch.isnan(spec_label_v)] = 0.0
                 spec_ini_v = spec_ini_v.squeeze(1)
@@ -282,20 +304,32 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         val_swh_loss_sum += loss_swh_v.item()
                         val_swh_batches += 1
 
+                if buoy_swh_v is not None and buoy_mask_v is not None and buoy_weight > 0:  #SHC
+                    buoy_valid_v = buoy_mask_v.bool() & torch.isfinite(buoy_swh_v) & (buoy_swh_v != 0)  #SHC
+                    if buoy_valid_v.any():  #SHC
+                        buoy_pred_v = _spectra_to_swh(spec_output_rollout_v, model)  #SHC
+                        loss_buoy_v = loss_func(  #SHC
+                            torch.masked_select(buoy_pred_v, buoy_valid_v),  #SHC
+                            torch.masked_select(buoy_swh_v, buoy_valid_v),  #SHC
+                        ).mean()  #SHC
+                        if torch.isnan(loss_buoy_v):  #SHC
+                            loss_buoy_v = torch.tensor(0.0, device=device)  #SHC
+                        val_buoy_loss_sum += loss_buoy_v.item()  #SHC
+                        val_buoy_batches += 1  #SHC
+
         epoch_val_loss = val_loss_sum / len(val_loader)
         epoch_val_swh_loss = val_swh_loss_sum / max(val_swh_batches, 1)
-        #total_val_loss = epoch_val_loss + swh_weight * epoch_val_swh_loss
-        sig1 = torch.std(spec_output_rollout_v.view(-1,1)).item() #某个batch的spectrum标准差/总体标准差？
-        sig2 = torch.std(swh_pred_v.view(-1,1)).item()            #某个batch的swh标准差/总体标准差？
-        total_val_loss = epoch_val_loss / sig1**2/2 + epoch_val_swh_loss / sig2**2/2
+        epoch_val_buoy_loss = val_buoy_loss_sum / max(val_buoy_batches, 1)  #SHC
+        total_val_loss = epoch_val_loss + swh_weight * epoch_val_swh_loss + buoy_weight * epoch_val_buoy_loss  #SHC
 
         train_losses.append(epoch_train_loss)
         val_losses.append(epoch_val_loss)
         learning_rates.append(scheduler.get_last_lr()[0])
         logger.info(
             f"Epoch {epoch+1} Summary: Train Loss: {epoch_train_loss:.6f}, "
-            f"Train SWH MSE: {epoch_train_swh_loss:.6f}, Val Loss: {epoch_val_loss:.6f}, "
-            f"Val SWH MSE: {epoch_val_swh_loss:.6f}"
+            f"Train SWH MSE: {epoch_train_swh_loss:.6f}, Train Buoy MSE: {epoch_train_buoy_loss:.6f}, "  #SHC
+            f"Val Loss: {epoch_val_loss:.6f}, Val SWH MSE: {epoch_val_swh_loss:.6f}, "
+            f"Val Buoy MSE: {epoch_val_buoy_loss:.6f}"  #SHC
         )
 
         if total_val_loss < best_val_loss:
@@ -328,9 +362,12 @@ def parse_args():
     parser.add_argument('--wave-nc', type=str, required=True, help='Path to ERA5 wave NetCDF')
     parser.add_argument('--wind-nc', type=str, required=True, help='Path to ERA5 wind NetCDF')
     parser.add_argument('--altimetry-nc', type=str, default=None, help='Optional altimetry NetCDF with SWH observations')
+    parser.add_argument('--bathymetry-nc', type=str, default=None, help='Optional 0.05-degree bathymetry NetCDF with a depth variable')  #hsm
+    parser.add_argument('--buoy-nc', type=str, default=None, help='Path to preprocessed buoy NetCDF with SWH observations')  #shc
     parser.add_argument('--lon', type=float, nargs=2, default=None, metavar=('MIN', 'MAX'), help='Optional longitude subset')
     parser.add_argument('--lat', type=float, nargs=2, default=None, metavar=('MAX', 'MIN'), help='Optional latitude subset')  #TODO
     parser.add_argument('--swh-weight', type=float, default=0.01, help='Weight for optional altimetry SWH loss')
+    parser.add_argument('--buoy-weight', type=float, default=0.01, help='Weight for optional buoy SWH loss')  #SHC
     parser.add_argument('--start-date', type=str, required=True, help="Start datetime, e.g., '2022-01-03 00:00:00'")
     parser.add_argument('--end-date', type=str, required=True, help="End datetime, e.g., '2022-01-07 23:00:00'")
     parser.add_argument('--config-file', type=str, default="./model_configs/model_cnnfusion.gin", help='Path to gin configuration file')
@@ -341,6 +378,12 @@ def parse_args():
         type=int,
         default=1,
         help='Interval in hours between sample start times; each rollout remains hourly-continuous',
+    )
+    parser.add_argument(
+        '--target-dx',#HSM
+        type=float,
+        default=None,
+        help='Optional dense-grid spacing in degrees (e.g. 0.05). Requires --lon/--lat; interpolates spectrum and forcings onto a regular grid.',
     )
     parser.add_argument('--batch-size', type=int, default=8, help='Batch size for training')
     parser.add_argument('--epochs', type=int, default=50, help='Number of training epochs')
@@ -405,6 +448,8 @@ if __name__ == '__main__':
         wave_nc=args.wave_nc,
         wind_nc=args.wind_nc,
         altimetry_nc=args.altimetry_nc,  #by LWF
+        bathymetry_nc=args.bathymetry_nc,  #hsm
+        buoy_nc=args.buoy_nc,  #shc
         lon=lon,
         lat=lat,
         start_date=args.start_date,
@@ -418,6 +463,7 @@ if __name__ == '__main__':
         norm_stats_path=args.norm_stats_path,
         sparse_mask_path=args.sparse_mask_path,
         seed=args.seed,
+        target_dx=args.target_dx, #by HSM
     )
 
     # Build cache once then switch loaders to cached npy-backed dataset for subsequent epochs
@@ -429,6 +475,11 @@ if __name__ == '__main__':
     lat = getattr(ds_obj, 'spec_lat', None)
     if lon is None or lat is None:
         raise ValueError("spec_lon/spec_lat not available from training dataset")
+    if args.target_dx is not None:#HSM
+        logger.info(
+            f"Dense-grid interpolation enabled: target_dx={args.target_dx}°, "
+            f"model grid lon={len(lon)} lat={len(lat)}"
+        )
     theta = np.arange(7.5, 352.5 + 15, 15)
     freq = np.full(30, 0.03453) * (1.1 ** np.arange(0, 30))
 
@@ -516,5 +567,6 @@ if __name__ == '__main__':
         spec_norm=spec_norm,
         input_norm=input_norm,
         swh_weight=args.swh_weight,
+        buoy_weight=args.buoy_weight,  #SHC
     )
 

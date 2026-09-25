@@ -22,7 +22,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_THIS_DIR / "Visualize_E2E"))
 #matplotlib.use("Agg")
 
-from utils_e2e_data import compute_metrics, get_var_config, set_publish_style
+from Visualize_E2E.utils_e2e_data import compute_metrics, get_var_config, set_publish_style
 
 
 MAX_SCATTER_POINTS = 5_000_000
@@ -35,13 +35,13 @@ def parse_args():
     parser.add_argument(
         "--nc-path",
         type=str,
-        default=r"./saved_models/with_pretrain_model_model_unetParam_c5_learnW/integral_parameters/wave_parameters.nc",
+        default=r"./saved_models/model_mlpParam_c5_sdnEmb2/integral_parameters/wave_parameters.nc",
         help="Path to wave_parameters.nc",
     )
     parser.add_argument(
         "--save-dir",
         type=str,
-        default=r"./saved_models/with_pretrain_model_model_unetParam_c5_learnW/integral_parameters",
+        default=r"./saved_models/model_mlpParam_c5_sdnEmb2/integral_parameters",
         help="Directory to save overall figure",
     )
     parser.add_argument(
@@ -216,22 +216,27 @@ def _compute_spatial_metrics(pred_data: np.ndarray, true_data: np.ndarray, valid
     return {"CC": cc, "Bias": bias, "RMSE": rmse, "SI": si}
 
 
-def plot_scatter_2x2(scatter_data: dict, save_dir: str):
-    """Only scatter part of plot_overall, 2x2 with altimetry-SWH."""
+def plot_scatter_3x2(scatter_data: dict, save_dir: str):  #LWF
+    """Scatter 3x2: swh/mwd/mwp/swh_alt/swh_buoy, last panel empty."""  #LWF
     set_publish_style()
-    fig, axes = plt.subplots(2, 2, figsize=(12, 12), dpi=300)
+    fig, axes = plt.subplots(3, 2, figsize=(12, 18), dpi=300)  #LWF
 
-    panels = [
+    panels = [  #LWF
         ("swh", "SWH"),
         ("mwd", "MWD"),
         ("mwp", "MWP"),
         ("swh_alt", "SWH-Altimetry"),
+        ("swh_buoy", "SWH-Buoy"),  #LWF
+        (None, None),  #LWF last empty
     ]
 
     for i, (key, title_name) in enumerate(panels):
         ax = axes[i // 2, i % 2]
+        if key is None:  #LWF
+            ax.axis("off")  #LWF
+            continue  #LWF
         is_angle = (key == "mwd")
-        base_var = "swh" if key == "swh_alt" else key
+        base_var = "swh" if key in ("swh_alt", "swh_buoy") else key  #LWF
         vcfg = get_var_config(base_var)
         unit = f" ({vcfg['unit']})" if vcfg.get("unit") else ""
         unit_short = f" {vcfg['unit']}" if vcfg.get("unit") else ""
@@ -290,7 +295,7 @@ def plot_scatter_2x2(scatter_data: dict, save_dir: str):
         cb.ax.tick_params(labelsize=9)
 
     os.makedirs(save_dir, exist_ok=True)
-    save_path = os.path.join(save_dir, "scatter_2x2_comparison.png")
+    save_path = os.path.join(save_dir, "scatter_3x2_comparison.png")  #LWF
     plt.tight_layout()
     plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
@@ -348,6 +353,21 @@ if __name__ == "__main__":
         else:
             scatter_data["swh_alt"] = {"label": np.array([]), "pred": np.array([])}
 
-    plot_scatter_2x2(scatter_data=scatter_data, save_dir=str(save_dir))
+        # 浮标 SWH vs 预测 SWH（优先 swh_buoy_pred，否则用全场 swh_pred）  #LWF
+        if "swh_buoy_true" in ds.variables:  #LWF
+            buoy_true = ds["swh_buoy_true"].values  #LWF
+            buoy_pred = ds["swh_buoy_pred"].values if "swh_buoy_pred" in ds.variables else ds["swh_pred"].values  #LWF
+            buoy_mask = full_mask & np.isfinite(buoy_true) & (buoy_true != 0)  #LWF
+            scatter_data["swh_buoy"] = _collect_scatter(  #LWF
+                pred_data=buoy_pred,  #LWF
+                true_data=buoy_true,  #LWF
+                valid_mask=buoy_mask,  #LWF
+                max_points=args.max_scatter_points,  #LWF
+            )  #LWF
+            print("Prepared metrics for swh_buoy")  #LWF
+        else:  #LWF
+            scatter_data["swh_buoy"] = {"label": np.array([]), "pred": np.array([])}  #LWF
+
+    plot_scatter_3x2(scatter_data=scatter_data, save_dir=str(save_dir))  #LWF
     print(f"Done. Figure saved under: {save_dir}")
 
