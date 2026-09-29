@@ -189,7 +189,10 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     spec_output_rollout[:, step] = spec_next
 
             with profiler.profile("3. Loss Calculation"):
-                loss_mask = sparse_mask.unsqueeze(-1)
+                fine_mask = (torch.mean(spec_label[0,0],axis=(2,3)) != 0)
+                fine_mask = fine_mask[None,None,:,:,None,None]
+                loss_mask = sparse_mask.unsqueeze(-1) & fine_mask #loss_mask是细分辨率的mask
+                #pcolor(lon,lat,torch.mean(spec_label[0,0],axis=(2,3)).detach().cpu().numpy().transpose());colorbar()
                 spec_output_for_loss = spec_output_rollout
                 spec_label_for_loss = spec_label
                 if norm_mean is not None and norm_std is not None:
@@ -206,7 +209,8 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     swh_mask = torch.isfinite(swh_label)
                     if swh_mask.any():
                         swh_pred = _spectra_to_swh(spec_output_rollout, model)
-                        #pcolor(lon,lat,swh_pred[0,-1,:,:].detach().cpu().numpy().transpose());pcolor(lon,lat,swh_label[0,-1,:,:].detach().cpu().numpy().transpose());colorbar();show()
+                        #pcolor(lon,lat,swh_pred[0,-1,:,:].detach().cpu().numpy().transpose());colorbar();show()
+                        #pcolor(lon,lat,swh_label[0,-1,:,:].detach().cpu().numpy().transpose());colorbar();show()
                         swh_loss = loss_func(
                             torch.masked_select(swh_pred, swh_mask),
                             torch.masked_select(swh_label, swh_mask),
@@ -283,7 +287,11 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     )
                     spec_output_rollout_v[:, step] = spec_next_v
 
-                loss_mask_v = sparse_mask_v.unsqueeze(-1)
+                fine_mask_v = (torch.mean(spec_label_v[0,0],axis=(2,3)) != 0)
+                fine_mask_v = fine_mask_v[None,None,:,:,None,None]
+                loss_mask_v = sparse_mask_v.unsqueeze(-1) & fine_mask_v #loss_mask是细分辨率的mask
+                #loss_mask_v = sparse_mask_v.unsqueeze(-1)
+                
                 loss_v = loss_func(
                     torch.masked_select(spec_output_rollout_v, loss_mask_v),
                     torch.masked_select(spec_label_v, loss_mask_v),
@@ -291,7 +299,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                 val_loss_sum += loss_v.item()
 
                 if swh_label_v is not None and swh_weight > 0:
-                    swh_label_v = swh_label_v.flip(-1)
+                    #swh_label_v = swh_label_v.flip(-1)
                     swh_mask_v = torch.isfinite(swh_label_v)
                     if swh_mask_v.any():
                         swh_pred_v = _spectra_to_swh(spec_output_rollout_v, model)
