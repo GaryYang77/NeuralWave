@@ -35,13 +35,13 @@ def parse_args():
     parser.add_argument(
         "--nc-path",
         type=str,
-        default=r"./saved_models/model_mlpParam_c5_sdnEmb2/integral_parameters/wave_parameters.nc",
+        default=r"./saved_models/Regional_case2_mask/integral_parameters/wave_parameters.nc",
         help="Path to wave_parameters.nc",
     )
     parser.add_argument(
         "--save-dir",
         type=str,
-        default=r"./saved_models/model_mlpParam_c5_sdnEmb2/integral_parameters",
+        default=r"./saved_models/Regional_case2_mask/integral_parameters",
         help="Directory to save overall figure",
     )
     parser.add_argument(

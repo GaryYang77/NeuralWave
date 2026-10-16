@@ -14,9 +14,9 @@ cd "$REPO_ROOT"
 SPECTRUM_DIR="../data/RawSpectrum"
 WAVE_NC="../data/global/ERA5_2023_wave_global.nc"
 WIND_NC="../data/global/ERA5_2023_wind_global.nc"
-ALTIMETRY_NC="../data/altimetry_no_al_TWS_2023.nc"
+ALTIMETRY_NC="../data/altimetry_8sat_merged_005deg_2023.nc"
 BATHYMETRY_NC="../data/Grid_bathymetry_0.05.nc"  #hsm regional_bathymetry_0.05.nc最小水深为1m，疑似容易溢出
-BUOY_NC="../data/buoy_swh_grid_005deg_20250101_20260731.nc"  #LWF
+BUOY_NC="../data/buoy_swh_grid_005deg_2010-2024.nc"  #LWF
 START_DATE='2023-01-01 00:00:00'
 END_DATE='2023-01-07 23:00:00'
 LON0=116.0
@@ -27,24 +27,43 @@ TARGET_DX=0.05
 
 #CONFIG_FILE="./model_configs/model_unetParam_c5.gin"
 #SAVE_DIR="./saved_models/pre_trained_SCS/pretrained_SCS_best_model.pth"
-CONFIG_FILE="./model_configs/Regional_model_mlpParam_c5_sdnEmb2_NNTend.gin"
-SAVE_DIR="saved_models/Regional_mlpParam_c5_sdnEmb2_Buoy"
-MODEL_PATH="saved_models/Regional_mlpParam_c5_sdnEmb2_Buoy/best_model.pth"
-RESULTS_DIR="./saved_models/Regional_mlpParam_c5_sdnEmb2_Buoy"
+#case 0, 即粗分辨率上调好的
+CONFIG_FILE="./model_configs/model_mlpParam_c5_sdnEmb2_NNTend_0720.gin"
+SAVE_DIR="saved_models/model_mlpParam_c5_sdnEmb2_NNTend_0720"
+MODEL_PATH="saved_models/model_mlpParam_c5_sdnEmb2_NNTend_0720/best_model.pth"
+RESULTS_DIR="./saved_models/model_mlpParam_c5_sdnEmb2_NNTend_0720"
 
 CONFIG_FILE="./model_configs/Regional_model_mlpParam_c5_sdnEmb2_NNTend.gin"
 SAVE_DIR="saved_models/Regional_model_mlpParam_c5_sdnEmb2_NNTend_0720"
 MODEL_PATH="saved_models/model_mlpParam_c5_sdnEmb2_NNTend_0720/best_model.pth"
 RESULTS_DIR="./saved_models/Regional_model_mlpParam_c5_sdnEmb2_NNTend_0720"
 
-#在CBC上进行了一些训练
+#case 4, 多任务
 CONFIG_FILE="./model_configs/Regional_model_mlpParam_c5_sdnEmb2_NNTend.gin"
-SAVE_DIR="saved_models/Regional_case1"
-MODEL_PATH="saved_models/Regional_case1/best_model.pth"
-RESULTS_DIR="./saved_models/Regional_case1"
+SAVE_DIR="saved_models/Regional_case4_diff"
+MODEL_PATH="saved_models/Regional_case4_diff/best_model.pth"
+RESULTS_DIR="./saved_models/Regional_case4_diff"
+
+#case 0, 即粗分辨率上调好的
+CONFIG_FILE="./model_configs/Regional_model_mlpParam_c5_sdnEmb2_NNTend.gin" #Gin要换成小时间步
+SAVE_DIR="saved_models/model_mlpParam_c5_sdnEmb2_NNTend_0720"
+MODEL_PATH="saved_models/model_mlpParam_c5_sdnEmb2_NNTend_0720/best_model.pth"
+RESULTS_DIR="./saved_models/model_mlpParam_c5_sdnEmb2_NNTend_0720"
+
+#case 2, 调整了mask之后，进行了完整的50步训练
+CONFIG_FILE="./model_configs/Regional_model_mlpParam_c5_sdnEmb2_NNTend.gin"
+SAVE_DIR="saved_models/Regional_case2_mask"
+MODEL_PATH="saved_models/Regional_case2_mask/best_model.pth"
+RESULTS_DIR="./saved_models/Regional_case2_mask"
+
+#case 3,调整了mask之后，用22年一整年的数据进行训练，且改正了buoy时间
+CONFIG_FILE="./model_configs/Regional_model_mlpParam_c5_sdnEmb2_NNTend.gin"
+SAVE_DIR="saved_models/Regional_case3_weight_correctBuoy"
+MODEL_PATH="saved_models/Regional_case3_weight_correctBuoy/best_model.pth"
+RESULTS_DIR="./saved_models/Regional_case3_weight_correctBuoy"
 
 BATCH_SIZE=1
-LEAD_TIME=12
+LEAD_TIME=24
 NUM_WORKERS=0
 CACHED_LOADER=true
 DEVICE="cuda:0"
@@ -55,7 +74,7 @@ NORM_STATS_PATH="./data/data_validate_norm_stats.json"
 INPUT_NORM_PATH=""
 
 SAMPLE_INDICES="0:9" # e.g. '0:100:2' or '0,5,10'
-VIZ_SAMPLES="0:9"
+VIZ_SAMPLES=""
 SAVE_SPECTRA_SAMPLES=""
 OUTPUT_PARAMS="swh,mwd,mwp,swh_alt,swh_buoy,mwd_buoy,mwp_buoy" #LWF: swh_alt←高度计; *_buoy←浮标位置积分量
 

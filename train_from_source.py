@@ -137,6 +137,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
     best_val_loss = float('inf')
     early_stop_counter = 0
     train_losses, val_losses, learning_rates = [], [], []
+    train_s1,train_s2,train_s3 = [],[],[] #for weighting LWF
 
     profiler = Profiler(device=device)
     norm_mean = None
@@ -157,7 +158,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
         pbar = tqdm(prefetcher, desc=f"Epoch {epoch+1}/{epochs} [Train]", total=len(train_loader))
 
         for batch in pbar:
-            spec_ini, forcings, bathy, spec_label, swh_label, buoy_swh, buoy_mask, mask, sparse_mask, _ = _unpack_source_train_batch(batch)  #SHC
+            spec_ini, forcings, bathy, spec_label, swh_label, buoy_swh, buoy_mask, mask, sparse_mask, time_str = _unpack_source_train_batch(batch)  #SHC
             with profiler.profile("1. Data Loading"):
                 spec_ini[torch.isnan(spec_ini)] = 0.0
                 spec_label[torch.isnan(spec_label)] = 0.0
@@ -203,7 +204,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     torch.masked_select(spec_label_for_loss, loss_mask),
                 ).mean()
 
-                swh_loss = torch.tensor(0.0, device=device)
+                swh_loss = torch.tensor(0.0, device=device);swh_mask = torch.tensor([False])
                 if swh_label is not None and swh_weight > 0:
                     #swh_label = swh_label.flip(-1) #孙浩辰版本的代码不能开这个
                     swh_mask = torch.isfinite(swh_label)
@@ -220,7 +221,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         train_swh_loss_sum += swh_loss.item()
                         train_swh_batches += 1
 
-                buoy_loss = torch.tensor(0.0, device=device)  #SHC
+                buoy_loss = torch.tensor(0.0, device=device);buoy_valid = torch.tensor([False])  #SHC
                 if buoy_swh is not None and buoy_mask is not None and buoy_weight > 0:  #SHC
                     buoy_valid = buoy_mask.bool() & torch.isfinite(buoy_swh) & (buoy_swh != 0)  #SHC
                     if buoy_valid.any():  #SHC
@@ -236,7 +237,12 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         train_buoy_loss_sum += buoy_loss.item()  #SHC
                         train_buoy_batches += 1  #SHC
 
-                loss = spectrum_loss + swh_weight * swh_loss + buoy_weight * buoy_loss  #SHC
+                #loss = spectrum_loss + swh_weight * swh_loss + buoy_weight * buoy_loss  #SHC
+                s1 = torch.log(torch.std(torch.masked_select(spec_output_for_loss, loss_mask)- torch.masked_select(spec_label_for_loss, loss_mask))**2); train_s1.append(s1.item())
+                s2 = torch.log(torch.std(torch.masked_select(swh_pred, swh_mask)- torch.masked_select(swh_label, swh_mask))**2) if swh_mask.any() else torch.tensor(0.0, device=device); train_s2.append(s2.item())
+                s3 = torch.log(torch.std(torch.masked_select(buoy_pred, buoy_valid)- torch.masked_select(buoy_swh, buoy_valid))**2) if buoy_valid.any() else torch.tensor(0.0, device=device); train_s3.append(s3.item())
+                loss = spectrum_loss*torch.exp(-s1) + swh_loss*torch.exp(-s2) + buoy_loss*torch.exp(-s3) + s1 + s2 + s3     #LWF, multiple-task
+                
 
             train_loss_sum += loss.item()
             with profiler.profile("4. Backward Pass"):
@@ -244,7 +250,8 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
             with profiler.profile("5. Optimizer Step"):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
                 optimizer.step()
-            pbar.set_postfix(loss=f"{loss.item():.6f}", swh=f"{swh_loss.item():.6f}", buoy=f"{buoy_loss.item():.6f}", lr=f"{scheduler.get_last_lr()[0]:.1e}")  #SHC
+            pbar.set_postfix(loss=f"{loss.item():.2e}", swh=f"{swh_loss.item():.2e}", buoy=f"{buoy_loss.item():.2e}")  #LWF
+            pbar.set_postfix(s1=f"{s1.item():.2e}", s2=f"{s2.item():.2e}", s3=f"{s3.item():.2e}")  #LWF
 
         profiler.report()
         epoch_train_loss = train_loss_sum / len(train_loader)
@@ -296,8 +303,9 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                     torch.masked_select(spec_output_rollout_v, loss_mask_v),
                     torch.masked_select(spec_label_v, loss_mask_v),
                 ).mean()
-                val_loss_sum += loss_v.item()
+                #val_loss_sum += loss_v.item() #原来val_loss_sum在这里汇总，移到后面
 
+                epoch_val_swh_loss = 0.0;swh_mask_v = torch.tensor([False]) #weighting LWF
                 if swh_label_v is not None and swh_weight > 0:
                     #swh_label_v = swh_label_v.flip(-1)
                     swh_mask_v = torch.isfinite(swh_label_v)
@@ -312,6 +320,7 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         val_swh_loss_sum += loss_swh_v.item()
                         val_swh_batches += 1
 
+                epoch_val_buoy_loss = 0.0; buoy_valid_v = torch.tensor([False]) #weighting LWF
                 if buoy_swh_v is not None and buoy_mask_v is not None and buoy_weight > 0:  #SHC
                     buoy_valid_v = buoy_mask_v.bool() & torch.isfinite(buoy_swh_v) & (buoy_swh_v != 0)  #SHC
                     if buoy_valid_v.any():  #SHC
@@ -325,19 +334,22 @@ def train_model(train_loader, val_loader, model, lead_time, epochs, lr, patience
                         val_buoy_loss_sum += loss_buoy_v.item()  #SHC
                         val_buoy_batches += 1  #SHC
 
+                s1 = torch.log(torch.std(torch.masked_select(spec_output_rollout_v, loss_mask_v)- torch.masked_select(spec_label_v, loss_mask_v))**2)
+                s2 = torch.log(torch.std(torch.masked_select(swh_pred_v, swh_mask_v)- torch.masked_select(swh_label_v, swh_mask_v))**2) if swh_mask_v.any() else torch.tensor(0.0, device=device)
+                s3 = torch.log(torch.std(torch.masked_select(buoy_pred_v, buoy_valid_v)- torch.masked_select(buoy_swh_v, buoy_valid_v))**2) if buoy_valid_v.any() else torch.tensor(0.0, device=device)
+                total_val_loss = loss_v*torch.exp(-s1) + epoch_val_swh_loss*torch.exp(-s2) + epoch_val_buoy_loss*torch.exp(-s3) + s1 + s2 + s3     #LWF, multiple-task
+                val_loss_sum += total_val_loss.item() #新的val_loss_sum在这里汇总
+        
         epoch_val_loss = val_loss_sum / len(val_loader)
         epoch_val_swh_loss = val_swh_loss_sum / max(val_swh_batches, 1)
         epoch_val_buoy_loss = val_buoy_loss_sum / max(val_buoy_batches, 1)  #SHC
-        total_val_loss = epoch_val_loss + swh_weight * epoch_val_swh_loss + buoy_weight * epoch_val_buoy_loss  #SHC
 
         train_losses.append(epoch_train_loss)
         val_losses.append(epoch_val_loss)
         learning_rates.append(scheduler.get_last_lr()[0])
         logger.info(
-            f"Epoch {epoch+1} Summary: Train Loss: {epoch_train_loss:.6f}, "
-            f"Train SWH MSE: {epoch_train_swh_loss:.6f}, Train Buoy MSE: {epoch_train_buoy_loss:.6f}, "  #SHC
-            f"Val Loss: {epoch_val_loss:.6f}, Val SWH MSE: {epoch_val_swh_loss:.6f}, "
-            f"Val Buoy MSE: {epoch_val_buoy_loss:.6f}"  #SHC
+            f"Epoch {epoch+1} Summary: Train Loss: {epoch_train_loss:.2e}, Val Loss: {epoch_val_loss:.2e}"
+            f"Val s1: {s1.item():.2e}, Val s2: {s2.item():.2e}, Val s3: {s3.item():.2e}"
         )
 
         if total_val_loss < best_val_loss:
@@ -430,6 +442,9 @@ if __name__ == '__main__':
         config_name = os.path.splitext(os.path.basename(args.config_file))[0]
         args.save_dir = os.path.join("./saved_models", config_name)
     os.makedirs(args.save_dir, exist_ok=True)
+    #在这里补充：创建文件夹后，把train_from_source.py文件复制到文件夹中
+    import shutil
+    shutil.copy("train_from_source.py", args.save_dir)
 
     device = torch.device(args.device if torch.cuda.is_available() else "cpu")
     logger = create_logger()

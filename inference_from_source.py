@@ -221,7 +221,7 @@ def save_results_and_visualize(
     # 输出高度计 SWH 的整体 RMSE（与主指标日志风格一致）
     if all_altimetry_swh_filtered is not None and 'swh' in all_pred_params_filtered:
         pred_swh = all_pred_params_filtered['swh']
-        alt_swh = all_altimetry_swh_filtered[:,:,:,::-1] #最后一个维度要翻转， LWF
+        alt_swh = all_altimetry_swh_filtered  #不要翻转了
         all_label_params_filtered['swh_alt'] = alt_swh #补充了高度计swh，这样就可以直接在
         ocean_mask = np.broadcast_to(all_masks_filtered.squeeze(-1)[:, None, :, :], pred_swh.shape)
         alt_valid_mask = np.isfinite(alt_swh) & (alt_swh != 0)
@@ -752,13 +752,18 @@ def run_inference_with_loader(
 
         spec_output_np = spec_output_rollout.detach().cpu().numpy()
         spec_label_np = spec_label.detach().cpu().numpy()
-
+        
         pred_params = calculate_wave_parameters(spec_output_np, ds_info['freq'], ds_info['theta'])
         label_params = calculate_wave_parameters(spec_label_np, ds_info['freq'], ds_info['theta'])
         
-        # from matplotlib.pyplot import plot,pcolor,colorbar,show
-        # pcolor(lon,lat,pred_params['swh'][0,-1,:,:].transpose());colorbar();show()
-        # pcolor(lon,lat,label_params['swh'][0,-1,:,:].transpose());colorbar();show()
+        #by LWF，经验性处理nan值。不修改calculate_wave_parameters函数
+        label_params['swh'][label_params['swh']<1e-6] = np.nan
+        label_params['mwp'][label_params['mwp']==0] = np.nan
+        label_params['mwd'][np.abs(label_params['mwd']-225)<1e-3] = np.nan
+        
+        #from matplotlib.pyplot import plot,pcolor,colorbar,show
+        #pcolor(lon,lat,pred_params['mwd'][0,-1,:,:].transpose());colorbar();show()
+        #pcolor(lon,lat,label_params['mwd'][0,-1,:,:].transpose());colorbar();show()
 
         if compute_stokes:
             bathy_np = bathy.detach().cpu().numpy()

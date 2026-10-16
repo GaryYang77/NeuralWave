@@ -40,7 +40,7 @@ SWH_WEIGHT=0.01
 BUOY_WEIGHT=0.01  #SHC
 
 # ---- Training hyperparameters ----
-LEAD_TIME=1
+LEAD_TIME=3
 TARGET_DX=0.05
 BATCH_SIZE=1
 EPOCHS=50

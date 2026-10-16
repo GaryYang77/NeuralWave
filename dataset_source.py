@@ -814,23 +814,10 @@ class WaveSequenceDataset(Dataset):
         buoy_swh = None  #shc
         buoy_mask = None  #shc
         if self.ds_buoy is not None:  #shc
-            buoy_lon_name = "longitude" if "longitude" in self.ds_buoy.coords else "lon"  #shc
-            buoy_lat_name = "latitude" if "latitude" in self.ds_buoy.coords else "lat"  #shc
             buoy_time_name = "time" if "time" in self.ds_buoy.coords else "valid_time"  #shc
-            buoy_times = pd.DatetimeIndex(ts_slice) + pd.DateOffset(years=3)  #shc!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
-            buoy_lons = np.mod(np.asarray(self.spec_lon), 360.0)  #shc
-            buoy_lats = np.asarray(self.spec_lat)  #shc
-            buoy_indexers = {  #shc
-                buoy_time_name: buoy_times,  #shc
-                buoy_lon_name: buoy_lons,  #shc
-                buoy_lat_name: buoy_lats,  #shc
-            }  #shc
-            buoy_swh = self.ds_buoy["swh"].reindex(  #shc
-                buoy_indexers  #shc
-            ).transpose(buoy_time_name, buoy_lon_name, buoy_lat_name).values  #shc
-            buoy_mask = self.ds_buoy["buoy_mask"].reindex(  #shc
-                buoy_indexers, fill_value=0  #shc
-            ).transpose(buoy_time_name, buoy_lon_name, buoy_lat_name).values.astype(bool)  #shc
+            buoy_times = pd.DatetimeIndex(ts_slice)
+            buoy_swh = self.ds_buoy["swh"].sel(time=ts_slice).values.transpose(0,2,1)       #by LWF, swap lon and lat
+            buoy_mask= self.ds_buoy["buoy_mask"].sel(time=ts_slice).values.astype(bool).transpose(0,2,1) #by LWF
 
         result = (
             torch.from_numpy(spec_input).float(),
@@ -2443,12 +2430,13 @@ if __name__ == "__main__":
     parser.add_argument("--spectrum-dir", default="../data/RawSpectrum")
     parser.add_argument("--wave-nc", default="../data/global/ERA5_2023_wave_global.nc")
     parser.add_argument("--wind-nc", default="../data/global/ERA5_2023_wind_global.nc")
-    parser.add_argument("--altimetry-nc", default="../data/altimetry_no_al_merged_2023.nc")
+    parser.add_argument("--altimetry-nc", default="../data/altimetry_8sat_merged_005deg_2023.nc")
+    parser.add_argument("--buoy-nc", default="../data/buoy_swh_grid_005deg_2010-2024.nc")
     parser.add_argument("--start-date", default="2023-06-01 00:00:00")
-    parser.add_argument("--end-date", default="2023-12-29 23:00:00")
+    parser.add_argument("--end-date", default="2023-06-02 23:00:00")
     parser.add_argument("--lon", type=float, nargs=2, default=[116.0, 124.0])
     parser.add_argument("--lat", type=float, nargs=2, default=[30.0, 20.0])
-    parser.add_argument("--lead-time", type=int, default=24)
+    parser.add_argument("--lead-time", type=int, default=2)
     parser.add_argument("--train-split-ratio", type=float, default=0.9)
     parser.add_argument("--index", type=int, default=0, help="Dataset local index to fetch")
     args = parser.parse_args()
@@ -2472,6 +2460,7 @@ if __name__ == "__main__":
         wave_nc_path=args.wave_nc,
         wind_nc_path=args.wind_nc,
         altimetry_nc_path=args.altimetry_nc,
+        buoy_nc_path=args.buoy_nc,
         lon=lon,
         lat=lat,
         indices=train_idx,
@@ -2484,11 +2473,18 @@ if __name__ == "__main__":
 
     # 在此行设断点，逐步调试 __getitem__
     sample = ds[args.index]
-    if len(sample) == 8:
-        spec_ini, forcings, bathy, spec_label, swh_alt, mask, sparse_mask, time_strs = sample
-    else:
-        spec_ini, forcings, bathy, spec_label, mask, sparse_mask, time_strs = sample
-        swh_alt = None
+    spec_ini, forcings, bathy, spec_label = sample[:4]
+    rest = sample[4:]
+    swh_alt = None
+    buoy_swh = None
+    buoy_mask = None
+    if ds.ds_alt is not None:
+        swh_alt = rest[0]
+        rest = rest[1:]
+    if ds.ds_buoy is not None:
+        buoy_swh, buoy_mask = rest[0], rest[1]
+        rest = rest[2:]
+    mask, sparse_mask, time_strs = rest
 
     print("-" * 30)
     print(f"spec_ini:    {tuple(spec_ini.shape)}")
@@ -2497,6 +2493,9 @@ if __name__ == "__main__":
     print(f"spec_label:  {tuple(spec_label.shape)}")
     if swh_alt is not None:
         print(f"swh_alt:     {tuple(swh_alt.shape)}")
+    if buoy_swh is not None:
+        print(f"buoy_swh:    {tuple(buoy_swh.shape)}")
+        print(f"buoy_mask:   {tuple(buoy_mask.shape)}, valid={int(buoy_mask.sum())}")
     print(f"mask:        {tuple(mask.shape)}")
     print(f"sparse_mask: {tuple(sparse_mask.shape)}")
     print(f"time_strs:   {time_strs}")
